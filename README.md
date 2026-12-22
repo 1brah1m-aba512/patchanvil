@@ -1,5 +1,11 @@
 # patchanvil
 
+[![CI](https://github.com/1brah1m-aba512/patchanvil/actions/workflows/ci.yml/badge.svg)](https://github.com/1brah1m-aba512/patchanvil/actions/workflows/ci.yml)
+![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-111827?style=flat-square&logo=python&logoColor=3776AB)
+![Zero Dependencies](https://img.shields.io/badge/Runtime%20Deps-Zero-065F46?style=flat-square)
+![Tests](https://img.shields.io/badge/Tests-137%20Passing-111827?style=flat-square&logo=pytest&logoColor=0A9EDC)
+[![License: MIT](https://img.shields.io/badge/License-MIT-111827?style=flat-square)](LICENSE)
+
 A compact, pure-Python test-driven bug-fixing CLI agent built on the Python 3.11+ standard library (`dependencies = []`) — no LangChain, CrewAI, or heavyweight frameworks.
 
 `patchanvil` reproduces failing `pytest` checks, asks an LLM to inspect and edit source code through a strictly guarded toolbox, auto-verifies every edit with `pytest`, rolls back broken syntax or unapproved changes, and writes structured JSON + Markdown execution traces.
@@ -10,7 +16,7 @@ A compact, pure-Python test-driven bug-fixing CLI agent built on the Python 3.11
 flowchart LR
     A[Baseline pytest] --> B[LLM Client<br/>Gemini / OpenRouter / Ollama / Mock]
     B --> C[Guarded Toolbox<br/>list / search / read / edit / test]
-    C --> D[Auto-Verify pytest &<br/>AST Syntax Rollback]
+    C --> D[Auto-Verify pytest &<br/>Syntax Compile Rollback]
     D -->|Still failing & budget left| B
     D -->|Verified pass| E[Diff Approval<br/>Interactive / --yes / --dry-run]
     D -->|Budget exhausted| F[Rollback to Baseline]
@@ -72,9 +78,9 @@ Exit codes: `0` when tests pass, `1` when unresolved, `2` on configuration or `L
 uv run patchanvil trace /path/to/repo/.patchanvil/traces
 
 # Render a trace as Markdown, unified diff only, or raw JSON
-uv run patchanvil trace /path/to/repo/.patchanvil/traces/run-20260101T000000Z.json
-uv run patchanvil trace /path/to/repo/.patchanvil/traces/run-20260101T000000Z.json --diff-only
-uv run patchanvil trace /path/to/repo/.patchanvil/traces/run-20260101T000000Z.json --raw
+uv run patchanvil trace /path/to/repo/.patchanvil/traces/run-20260101T000000Z-a1b2c3.json
+uv run patchanvil trace /path/to/repo/.patchanvil/traces/run-20260101T000000Z-a1b2c3.json --diff-only
+uv run patchanvil trace /path/to/repo/.patchanvil/traces/run-20260101T000000Z-a1b2c3.json --raw
 ```
 
 ### Run the evaluation benchmark
@@ -137,6 +143,41 @@ Key takeaways:
 - **Faster convergence with stronger reasoning:** `nvidia/nemotron-3-ultra-550b-a55b:free` reached 15/15 in **2.3 avg steps / 5,019.4 avg tokens**, nearly half the steps and ~40% fewer tokens than `gemini-3.5-flash-lite` (4.3 steps / 8,405.9 tokens).
 - **Live guardrail enforcement:** Safety checks blocked 1 invalid/cheat edit attempt during the single-shot OpenRouter run on `medium_03_ttl_cache`.
 
+### Methodology & Raw Reports
+
+- `gemini-3.5-flash-lite` averages (`4.3` steps / `8,405.9` tokens) include the `0`-step / `0`-token `easy_02_empty_stats` timeout (`4.6` steps / `9,006.3` tokens across the 14 completed runs).
+- `gemini-3.5-flash-lite` ran with a 30s client timeout before the default was raised to 60s (`nvidia/nemotron-3-ultra-550b-a55b:free` ran with 60s).
+- Full per-task Markdown reports: [evals/results/nemotron-3-ultra-free.md](evals/results/nemotron-3-ultra-free.md) and [evals/results/gemini-3.5-flash-lite.md](evals/results/gemini-3.5-flash-lite.md).
+
+<details>
+<summary><strong>Example Run Output</strong> (<code>hard_01_three_file_traceback</code>)</summary>
+
+Illustrative `patchanvil fix --yes` output matching the verified `nvidia/nemotron-3-ultra-550b-a55b:free` benchmark metrics (`2/8` steps, `4,090` tokens, `0` blocked edits) on `evals/tasks/hard_01_three_file_traceback`:
+
+```text
+$ uv run patchanvil fix evals/tasks/hard_01_three_file_traceback \
+    --provider openrouter --model "nvidia/nemotron-3-ultra-550b-a55b:free" --yes
+Status: passed (passed) | Model: nvidia/nemotron-3-ultra-550b-a55b:free
+Steps: 2/8 | Tokens: 4090 | Blocked edits: 0 | Changes: applied
+Trace: <repo>/.patchanvil/traces/run-20260101T000000Z-a1b2c3.json | <repo>/.patchanvil/traces/run-20260101T000000Z-a1b2c3.md
+
+Patch diff:
+--- a/src/normalizer.py
++++ b/src/normalizer.py
+@@ -11,6 +11,8 @@
+     value, unit = parse_temperature(raw)
+     if unit == "F":
+         celsius = (value - 32.0) * 5.0 / 9.0
++    elif unit == "K":
++        celsius = value - 273.15
+     else:
+-        celsius = value - 273.15
++        celsius = value
+     return validate_celsius(celsius)
+```
+
+</details>
+
 Reproduce both runs:
 
 ```bash
@@ -144,20 +185,32 @@ uv run patchanvil eval --provider gemini --model gemini-3.5-flash-lite --delay 4
 uv run patchanvil eval --provider openrouter --model "nvidia/nemotron-3-ultra-550b-a55b:free" --delay 4
 ```
 
+## Design Tradeoffs & Limitations
+
+- **Stdlib-only runtime:** Keeping `dependencies = []` trades away framework conveniences (built-in telemetry backends, provider SDK retries, and streaming UIs) in exchange for a small, auditable core with zero supply-chain bloat.
+- **Process-level sandbox vs. OS isolation:** Subprocess execution with allowlisted env vars, `--rootdir`/`--confcutdir` confinement, and POSIX process-group kills prevents runaway loops and accidental secret leakage, but is not a container, VM, or seccomp boundary — only run against trusted repositories.
+- **Single-run eval variance (`n=15`):** The benchmark captures one pass per model across 15 hand-crafted tasks; free-tier latency, sampling variance, and transient timeouts can shift individual pass rates without multi-trial averaging.
+- **Python / `pytest` v1 scope:** Guardrails, pre-write `compile()` checks, and auto-verification assume Python source files tested by `pytest`, leaving other languages and test runners out of scope for v1.
+
 ## Project Layout
 
 ```text
+.github/workflows/
+  ci.yml         # GitHub Actions CI (Python 3.11 & 3.12, ruff + pytest)
 src/patchanvil/
-  sandbox.py   # Subprocess pytest runner with process-group timeouts & output caps
-  tools.py     # Guarded Toolbox (list/search/read/edit/test) & baseline snapshots
-  llm.py       # Protocol, MockLLMClient, GeminiClient, OpenAICompatibleClient, factory
-  agent.py     # Bounded BugFixerAgent loop, auto-verify, and confirm_apply hook
-  trace.py     # RunTrace / TraceStep serialization (JSON + Markdown)
-  cli.py       # patchanvil fix / eval / trace CLI entry point
+  sandbox.py     # Subprocess pytest runner with process-group timeouts & output caps
+  tools.py       # Guarded Toolbox (list/search/read/edit/test) & baseline snapshots
+  llm.py         # Protocol, MockLLMClient, GeminiClient, OpenAICompatibleClient, factory
+  agent.py       # Bounded BugFixerAgent loop, auto-verify, and confirm_apply hook
+  trace.py       # RunTrace / TraceStep serialization (JSON + Markdown)
+  cli.py         # patchanvil fix / eval / trace CLI entry point
 evals/
-  benchmark.py # Single-shot vs. agent benchmark runner & Markdown/JSON reporting
-  tasks/       # 15 isolated bug-fix repositories (5 easy, 5 medium, 5 hard)
-tests/         # Offline deterministic unit and integration test suite
+  benchmark.py   # Single-shot vs. agent benchmark runner & Markdown/JSON reporting
+  tasks/         # 15 isolated bug-fix repositories (5 easy, 5 medium, 5 hard)
+  results/       # Verified benchmark Markdown reports (Gemini & OpenRouter)
+tests/           # Offline deterministic unit and integration test suite
+AGENTS.md        # Repository engineering rules, guardrails, and verification gates
+LICENSE          # MIT License
 ```
 
 ## Development & Verification

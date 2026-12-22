@@ -6,8 +6,17 @@ build-backend = "hatchling.build"
 name = "patchanvil"
 version = "0.1.0"
 description = "Test-driven bug-fixing CLI agent in pure Python"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Ibrahim Abasiz", email = "ibrahimabasiz786@gmail.com" }]
 requires-python = ">=3.11"
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/1brah1m-aba512/patchanvil"
+Repository = "https://github.com/1brah1m-aba512/patchanvil"
+Issues = "https://github.com/1brah1m-aba512/patchanvil/issues"
 
 [project.scripts]
 patchanvil = "patchanvil.cli:main"
