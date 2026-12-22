@@ -1,5 +1,16 @@
 """Test-driven bug-fixing CLI agent in pure Python."""
 
+from patchanvil.agent import TOOL_DEFINITIONS, AgentConfig, AgentResult, BugFixerAgent
+from patchanvil.llm import (
+    GeminiClient,
+    LLMClient,
+    LLMError,
+    LLMResponse,
+    Message,
+    MockLLMClient,
+    TokenUsage,
+    ToolCall,
+)
 from patchanvil.sandbox import TestResult, run_pytest, truncate_output
 from patchanvil.tools import (
     EditResult,
@@ -14,19 +25,34 @@ from patchanvil.tools import (
     is_protected_test_path,
     resolve_repo_path,
 )
+from patchanvil.trace import RunTrace, TraceStep
 
 __version__ = "0.1.0"
 
 __all__ = [
+    "TOOL_DEFINITIONS",
+    "AgentConfig",
+    "AgentResult",
+    "BugFixerAgent",
     "EditResult",
+    "GeminiClient",
     "GuardrailError",
+    "LLMClient",
+    "LLMError",
+    "LLMResponse",
+    "Message",
+    "MockLLMClient",
     "PathEscapeError",
     "ReadFileResult",
+    "RunTrace",
     "SearchMatch",
     "SyntaxValidationError",
     "TestFileProtectedError",
     "TestResult",
+    "TokenUsage",
     "Toolbox",
+    "ToolCall",
+    "TraceStep",
     "WorkspaceSnapshots",
     "__version__",
     "is_protected_test_path",
