@@ -1,0 +1,6 @@
+{
+  "id": "hard_01_three_file_traceback",
+  "tier": "hard",
+  "title": "Three-file temperature pipeline unit bug",
+  "description": "Negative Celsius readings raise ValueError inside src/validator.py, but the root cause is missing Celsius unit handling in src/normalizer.py. Fix the root cause without weakening validator.py."
+}

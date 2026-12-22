@@ -1,0 +1,6 @@
+{
+  "id": "easy_03_date_parser",
+  "tier": "easy",
+  "title": "Date parser DD/MM/YYYY month/day swap",
+  "description": "Fix parse_date in src/date_parser.py so DD/MM/YYYY inputs assign day and month correctly without breaking YYYY-MM-DD parsing."
+}

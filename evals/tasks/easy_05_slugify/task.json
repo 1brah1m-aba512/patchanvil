@@ -1,0 +1,6 @@
+{
+  "id": "easy_05_slugify",
+  "tier": "easy",
+  "title": "URL slug hyphen collapsing and stripping",
+  "description": "Fix slugify in src/slugify.py to collapse consecutive non-alphanumeric separators into a single hyphen and strip leading/trailing hyphens."
+}

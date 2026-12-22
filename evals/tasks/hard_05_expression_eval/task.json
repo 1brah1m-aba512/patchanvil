@@ -1,0 +1,6 @@
+{
+  "id": "hard_05_expression_eval",
+  "tier": "hard",
+  "title": "Recursive-descent evaluator exponentiation and unary precedence",
+  "description": "Fix src/evaluator.py so exponentiation (**) is right-associative (2 ** 3 ** 2 == 512) and binds tighter than unary minus (-2 ** 2 == -4, (-2) ** 2 == 4, 2 ** -1 == 0.5)."
+}

@@ -1,0 +1,6 @@
+{
+  "id": "medium_04_log_cleaner",
+  "tier": "medium",
+  "title": "Greedy regex and unstripped quotes in log parser",
+  "description": "Fix parse_kv_line in src/log_cleaner.py so multiple quoted key=value pairs are parsed independently and surrounding double quotes are stripped."
+}

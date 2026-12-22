@@ -1,0 +1,6 @@
+{
+  "id": "easy_04_rate_limiter",
+  "tier": "easy",
+  "title": "Rate limiter inclusive threshold and window boundary",
+  "description": "Fix FixedWindowRateLimiter.allow in src/rate_limiter.py so it allows at most limit requests per window and resets at exact window expiration."
+}

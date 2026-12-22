@@ -1,0 +1,6 @@
+{
+  "id": "medium_05_config_merge",
+  "tier": "medium",
+  "title": "Recursive config merge mutates caller nested dicts",
+  "description": "Fix deep_merge in src/config_merge.py so merging nested dicts and mutable values never mutates defaults or shares mutable references with inputs."
+}

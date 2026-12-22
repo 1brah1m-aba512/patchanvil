@@ -1,0 +1,6 @@
+{
+  "id": "easy_01_off_by_one",
+  "tier": "easy",
+  "title": "Pagination off-by-one slice boundary",
+  "description": "Fix 1-indexed pagination slicing in src/pagination.py so page 1 returns the first page_size items."
+}

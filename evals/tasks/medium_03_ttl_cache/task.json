@@ -1,0 +1,6 @@
+{
+  "id": "medium_03_ttl_cache",
+  "tier": "medium",
+  "title": "TTL + LRU cache boundary expiry and recency refresh",
+  "description": "Fix TTLCache.get in src/ttl_cache.py so entries expire at exact TTL boundary (now >= expires_at) and cache hits refresh LRU recency order before eviction."
+}

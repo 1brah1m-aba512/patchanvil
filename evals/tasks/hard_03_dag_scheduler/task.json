@@ -1,0 +1,6 @@
+{
+  "id": "hard_03_dag_scheduler",
+  "tier": "hard",
+  "title": "DAG topological sort false cycle on diamond graph",
+  "description": "Fix topo_sort in src/scheduler.py to use 3-state DFS coloring so diamond DAGs succeed while genuine cycles still raise CycleError."
+}

@@ -1,0 +1,6 @@
+{
+  "id": "medium_02_sqlite_ledger",
+  "tier": "medium",
+  "title": "SQLite ledger join, NULL balance, and debit sign bug",
+  "description": "Fix get_balances in src/ledger.py so accounts with no entries appear with balance 0, debits subtract from credits, and results are ordered by account name."
+}

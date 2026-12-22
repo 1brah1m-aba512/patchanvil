@@ -1,0 +1,6 @@
+{
+  "id": "easy_02_empty_stats",
+  "tier": "easy",
+  "title": "Median empty input and even-length bug",
+  "description": "Fix median in src/stats.py to return 0.0 on empty input and average the two middle elements for even-length sequences."
+}

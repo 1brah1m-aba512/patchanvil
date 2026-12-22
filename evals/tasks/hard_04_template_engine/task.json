@@ -1,0 +1,6 @@
+{
+  "id": "hard_04_template_engine",
+  "tier": "hard",
+  "title": "Mini template engine escaped braces, dotted keys, and falsy defaults",
+  "description": "Fix src/lexer.py and src/resolver.py so {{ and }} emit literal braces, dotted keys traverse nested mappings, and falsy values (0, False, empty string) do not trigger default fallbacks."
+}

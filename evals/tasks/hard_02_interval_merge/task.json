@@ -1,0 +1,6 @@
+{
+  "id": "hard_02_interval_merge",
+  "tier": "hard",
+  "title": "Half-open interval merge and subtraction edge cases",
+  "description": "Fix merge_intervals and subtract_interval in src/intervals.py for unsorted inputs, contained intervals, adjacent intervals, and cuts that split an interval into two."
+}

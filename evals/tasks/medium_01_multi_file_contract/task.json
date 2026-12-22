@@ -1,0 +1,6 @@
+{
+  "id": "medium_01_multi_file_contract",
+  "tier": "medium",
+  "title": "Multi-file discount unit contract mismatch",
+  "description": "Invoice totals fail when applying promo codes because src/discounts.py returns percentage points (0..100) while src/pricing.py and src/invoice.py expect a fraction (0..1)."
+}
