@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -127,7 +128,11 @@ class BugFixerAgent:
                 rec("tool_call", out, f"pytest {out} (exit={res.exit_code})",
                     time.monotonic() - t0, tokens)
                 won = res.passed and call.arguments.get("test_target") == self.config.test_target
-                return Message("tool", _fmt_test(res), tool_name=call.name), False, won
+                return (
+                    Message("tool", _fmt_test(res), tool_name=call.name, tool_call_id=call.call_id),
+                    False,
+                    won,
+                )
             summary, obs = _dispatch(box, call)
             rec("tool_call", "ok", summary, time.monotonic() - t0, tokens)
             if call.name == "edit_file":
@@ -139,18 +144,34 @@ class BugFixerAgent:
                     duration_seconds=verify.duration_seconds,
                 ))
                 body = f"{obs}\nAuto-verify:\n{_fmt_test(verify)}"
-                return Message("tool", body, tool_name=call.name), False, verify.passed
-            return Message("tool", obs, tool_name=call.name), False, False
+                return (
+                    Message("tool", body, tool_name=call.name, tool_call_id=call.call_id),
+                    False,
+                    verify.passed,
+                )
+            return (
+                Message("tool", obs, tool_name=call.name, tool_call_id=call.call_id),
+                False,
+                False,
+            )
         except GuardrailError as exc:
             rec("tool_call", "blocked", str(exc), time.monotonic() - t0, tokens)
             body = f"BLOCKED ({type(exc).__name__}): {exc}"
-            return Message("tool", body, tool_name=call.name), True, False
+            return (
+                Message("tool", body, tool_name=call.name, tool_call_id=call.call_id),
+                True,
+                False,
+            )
         except _NON_FATAL as exc:
             rec("tool_call", "error", str(exc), time.monotonic() - t0, tokens)
             body = f"ERROR ({type(exc).__name__}): {exc}"
-            return Message("tool", body, tool_name=call.name), False, False
+            return (
+                Message("tool", body, tool_name=call.name, tool_call_id=call.call_id),
+                False,
+                False,
+            )
 
-    def run(self) -> AgentResult:
+    def run(self, *, confirm_apply: Callable[[str], bool] | None = None) -> AgentResult:
         """Execute the bounded inspect-edit-verify loop against repo_root."""
         cfg, started_at, start_mono = self.config, datetime.now(UTC).isoformat(), time.monotonic()
         box = Toolbox(
@@ -202,11 +223,19 @@ class BugFixerAgent:
                 messages.append(tool_msg)
                 if won:
                     patch_diff = box.get_diff()
-                    if not cfg.keep_changes:
+                    should_keep = cfg.keep_changes and (
+                        confirm_apply(patch_diff) if confirm_apply is not None else True
+                    )
+                    if not should_keep:
                         restored = box.rollback_all()
-                        msg = f"Dry-run rollback restored {len(restored)} file(s)"
+                        msg = (
+                            f"Dry-run rollback restored {len(restored)} file(s)"
+                            if not cfg.keep_changes
+                            else f"User declined patch; restored {len(restored)} file(s)"
+                        )
                         steps.append(TraceStep(step, "rollback", "rolled_back", msg))
-                    return finish(True, "passed", cfg.keep_changes, patch_diff)
+                        return finish(True, "passed", False, patch_diff)
+                    return finish(True, "passed", True, patch_diff)
 
         candidate_diff = box.get_diff()
         if restored := box.rollback_all():

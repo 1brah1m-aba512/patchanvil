@@ -16,13 +16,14 @@ from typing import Any
 
 from patchanvil.agent import TOOL_DEFINITIONS, AgentConfig, BugFixerAgent
 from patchanvil.llm import (
-    GeminiClient,
     LLMClient,
+    LLMError,
     LLMResponse,
     Message,
     MockLLMClient,
     TokenUsage,
     ToolCall,
+    create_llm_client,
 )
 from patchanvil.tools import (
     GuardrailError,
@@ -266,8 +267,11 @@ def run_benchmark(
     max_steps: int = 8,
     max_tokens: int = 32_000,
     timeout_seconds: float = 15.0,
+    delay_seconds: float = 0.0,
 ) -> BenchmarkReport:
     """Run both single-shot and agent evaluations across all given tasks."""
+    if delay_seconds < 0:
+        raise ValueError("delay_seconds must be non-negative")
     outcomes: list[TaskRunOutcome] = []
     model_name = "unknown"
     agent_cfg = AgentConfig(
@@ -277,6 +281,8 @@ def run_benchmark(
         keep_changes=False,
     )
     for idx, task in enumerate(tasks):
+        if idx > 0 and delay_seconds > 0:
+            time.sleep(delay_seconds)
         ss_llm = llm_factory()
         if idx == 0:
             model_name = ss_llm.model_name
@@ -430,8 +436,11 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Compare Single-Shot LLM edits vs BugFixerAgent on patchanvil eval tasks."
     )
-    parser.add_argument("--provider", choices=("gemini", "mock"), default="gemini")
-    parser.add_argument("--model", default="gemini-2.5-flash")
+    parser.add_argument(
+        "--provider", choices=("gemini", "openrouter", "ollama", "mock"), default="gemini"
+    )
+    parser.add_argument("--model", default=None, help="Model override (uses provider default).")
+    parser.add_argument("--base-url", default=None, help="Endpoint override for openrouter/ollama.")
     parser.add_argument(
         "--tier",
         action="append",
@@ -446,6 +455,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-steps", type=int, default=8)
     parser.add_argument("--max-tokens", type=int, default=32_000)
     parser.add_argument("--timeout", type=float, default=15.0)
+    parser.add_argument(
+        "--delay",
+        type=float,
+        default=0.0,
+        help="Seconds to sleep between tasks (helpful for free-tier RPM pacing).",
+    )
     parser.add_argument("--output", type=Path, help="Write Markdown report to this file.")
     parser.add_argument("--json-output", type=Path, help="Write raw JSON report to this file.")
     return parser
@@ -453,6 +468,9 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    if args.delay < 0:
+        print("Error: --delay must be non-negative.", file=sys.stderr)
+        return 2
     tasks = discover_tasks(
         args.tasks_dir,
         tiers=_split_filter_args(args.tier),
@@ -462,20 +480,38 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("No matching eval tasks found.", file=sys.stderr)
         return 1
 
-    if args.provider == "mock":
-        model_label = args.model if args.model != "gemini-2.5-flash" else "mock-demo"
-        llm_factory = _build_mock_llm_factory(model_label)
-    else:
-        def llm_factory() -> LLMClient:
-            return GeminiClient(model_name=args.model, timeout_seconds=max(args.timeout, 30.0))
+    try:
+        if args.provider == "mock":
+            llm_factory = _build_mock_llm_factory(args.model or "mock-demo")
+        else:
+            # Validate client construction eagerly before running any tasks.
+            create_llm_client(
+                args.provider,
+                model=args.model,
+                base_url=args.base_url,
+                timeout_seconds=max(args.timeout, 30.0),
+            )
 
-    report = run_benchmark(
-        tasks,
-        llm_factory,
-        max_steps=args.max_steps,
-        max_tokens=args.max_tokens,
-        timeout_seconds=args.timeout,
-    )
+            def llm_factory() -> LLMClient:
+                return create_llm_client(
+                    args.provider,
+                    model=args.model,
+                    base_url=args.base_url,
+                    timeout_seconds=max(args.timeout, 30.0),
+                )
+
+        report = run_benchmark(
+            tasks,
+            llm_factory,
+            max_steps=args.max_steps,
+            max_tokens=args.max_tokens,
+            timeout_seconds=args.timeout,
+            delay_seconds=args.delay,
+        )
+    except (LLMError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
     markdown = format_markdown_report(report)
     if args.output is not None:
         args.output.parent.mkdir(parents=True, exist_ok=True)

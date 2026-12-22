@@ -8,8 +8,10 @@ from patchanvil.llm import (
     LLMResponse,
     Message,
     MockLLMClient,
+    OpenAICompatibleClient,
     TokenUsage,
     ToolCall,
+    create_llm_client,
 )
 from patchanvil.sandbox import TestResult, run_pytest, truncate_output
 from patchanvil.tools import (
@@ -42,6 +44,7 @@ __all__ = [
     "LLMResponse",
     "Message",
     "MockLLMClient",
+    "OpenAICompatibleClient",
     "PathEscapeError",
     "ReadFileResult",
     "RunTrace",
@@ -55,6 +58,7 @@ __all__ = [
     "TraceStep",
     "WorkspaceSnapshots",
     "__version__",
+    "create_llm_client",
     "is_protected_test_path",
     "resolve_repo_path",
     "run_pytest",

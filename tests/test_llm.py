@@ -16,8 +16,10 @@ from patchanvil.llm import (
     LLMResponse,
     Message,
     MockLLMClient,
+    OpenAICompatibleClient,
     TokenUsage,
     ToolCall,
+    create_llm_client,
 )
 
 
@@ -186,3 +188,209 @@ def test_gemini_client_bad_json_and_network_error() -> None:
     net_client = GeminiClient(api_key="k", opener=net_fail)
     with pytest.raises(LLMError, match="request failed"):
         net_client.generate([Message("user", "hi")], [])
+
+
+def test_openai_compatible_request_and_tool_calls_parsing() -> None:
+    captured: dict[str, Any] = {}
+    secret = "or-secret-key-999"
+
+    def fake_opener(req: urllib.request.Request, timeout: float) -> _FakeHTTPResponse:
+        captured["url"] = req.full_url
+        captured["headers"] = dict(req.header_items())
+        captured["body"] = json.loads((req.data or b"").decode("utf-8"))
+        captured["timeout"] = timeout
+        return _FakeHTTPResponse(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "Inspecting module",
+                            "tool_calls": [
+                                {
+                                    "id": "call_99",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "read_file",
+                                        "arguments": json.dumps({"path": "src/app.py"}),
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 50,
+                    "completion_tokens": 20,
+                    "total_tokens": 70,
+                },
+            }
+        )
+
+    client = OpenAICompatibleClient(
+        model_name="google/gemini-2.5-flash",
+        base_url="https://openrouter.ai/api/v1/chat/completions",
+        api_key=secret,
+        timeout_seconds=18.0,
+        extra_headers={"X-Title": "patchanvil"},
+        opener=fake_opener,
+    )
+    messages = [
+        Message(role="system", content="You are patchanvil."),
+        Message(role="user", content="Tests failed."),
+        Message(
+            role="assistant",
+            content="",
+            tool_calls=(ToolCall("list_files", {"subpath": "src"}, call_id="call_1"),),
+        ),
+        Message(role="tool", tool_name="list_files", tool_call_id="call_1", content="src/app.py"),
+    ]
+    tools = [{"name": "read_file", "description": "Read", "parameters": {"type": "object"}}]
+    resp = client.generate(messages, tools)
+
+    assert captured["url"] == "https://openrouter.ai/api/v1/chat/completions"
+    assert captured["headers"]["Authorization"] == f"Bearer {secret}"
+    assert captured["headers"]["X-title"] == "patchanvil"
+    assert captured["timeout"] == 18.0
+
+    payload = captured["body"]
+    assert payload["model"] == "google/gemini-2.5-flash"
+    assert payload["tools"] == [{"type": "function", "function": tools[0]}]
+    assert payload["messages"][0] == {"role": "system", "content": "You are patchanvil."}
+    assert payload["messages"][2] == {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "list_files", "arguments": '{"subpath": "src"}'},
+            }
+        ],
+    }
+    assert payload["messages"][3] == {
+        "role": "tool",
+        "tool_call_id": "call_1",
+        "name": "list_files",
+        "content": "src/app.py",
+    }
+
+    assert resp.text == "Inspecting module"
+    assert resp.tool_calls == (
+        ToolCall(name="read_file", arguments={"path": "src/app.py"}, call_id="call_99"),
+    )
+    assert resp.usage == TokenUsage(prompt_tokens=50, completion_tokens=20, total_tokens=70)
+
+
+def test_openai_compatible_ollama_no_auth_header_and_synthesized_call_ids() -> None:
+    captured: dict[str, Any] = {}
+
+    def fake_opener(req: urllib.request.Request, timeout: float) -> _FakeHTTPResponse:
+        captured["headers"] = {k.lower(): v for k, v in req.header_items()}
+        captured["body"] = json.loads((req.data or b"").decode("utf-8"))
+        return _FakeHTTPResponse({"choices": [{"message": {"content": None, "tool_calls": []}}]})
+
+    client = OpenAICompatibleClient(
+        model_name="qwen2.5-coder:7b",
+        base_url="http://localhost:11434/v1/chat/completions",
+        opener=fake_opener,
+    )
+    resp = client.generate(
+        [
+            Message("assistant", tool_calls=(ToolCall("list_files", {}),)),
+            Message("tool", "src/a.py", tool_name="list_files"),
+        ],
+        [],
+    )
+    assert "authorization" not in captured["headers"]
+    assert captured["body"]["messages"][0]["tool_calls"][0]["id"] == "call_1"
+    assert captured["body"]["messages"][1]["tool_call_id"] == "call_1"
+    assert resp.text == ""
+    assert resp.tool_calls == ()
+
+
+def test_openai_compatible_malformed_tool_json_and_http_error_redaction() -> None:
+    secret = "super-secret-or-key"
+
+    def bad_tool_args(req: urllib.request.Request, timeout: float) -> _FakeHTTPResponse:
+        return _FakeHTTPResponse(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "tool_calls": [
+                                {"id": "c1", "function": {"name": "read_file", "arguments": "{bad"}}
+                            ]
+                        }
+                    }
+                ]
+            }
+        )
+
+    bad_client = OpenAICompatibleClient(
+        "m", "http://example.invalid/v1/chat/completions", opener=bad_tool_args
+    )
+    with pytest.raises(LLMError, match="invalid tool arguments JSON"):
+        bad_client.generate([Message("user", "hi")], [])
+
+    def failing_http(req: urllib.request.Request, timeout: float) -> _FakeHTTPResponse:
+        raise urllib.error.HTTPError(
+            req.full_url,
+            401,
+            "Unauthorized",
+            hdrs={},  # type: ignore[arg-type]
+            fp=io.BytesIO(f"Bad bearer token {secret}".encode()),
+        )
+
+    auth_client = OpenAICompatibleClient(
+        "m", "http://example.invalid/v1/chat/completions", api_key=secret, opener=failing_http
+    )
+    with pytest.raises(LLMError) as exc_info:
+        auth_client.generate([Message("user", "hi")], [])
+    assert "HTTP 401" in str(exc_info.value)
+    assert secret not in str(exc_info.value)
+    assert "[REDACTED]" in str(exc_info.value)
+
+    def net_fail(req: urllib.request.Request, timeout: float) -> Any:
+        raise urllib.error.URLError(f"boom {secret}")
+
+    net_client = OpenAICompatibleClient(
+        "m", "http://example.invalid/v1/chat/completions", api_key=secret, opener=net_fail
+    )
+    with pytest.raises(LLMError) as net_exc:
+        net_client.generate([Message("user", "hi")], [])
+    assert secret not in str(net_exc.value)
+    assert "[REDACTED]" in str(net_exc.value)
+
+
+def test_create_llm_client_providers(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "g-key")
+    gemini = create_llm_client("gemini")
+    assert isinstance(gemini, GeminiClient)
+    assert gemini.model_name == "gemini-2.5-flash"
+
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    with pytest.raises(LLMError, match="OPENROUTER_API_KEY"):
+        create_llm_client("openrouter")
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
+    openrouter = create_llm_client("openrouter")
+    assert isinstance(openrouter, OpenAICompatibleClient)
+    assert openrouter.model_name == "google/gemini-2.5-flash"
+    assert openrouter.base_url == "https://openrouter.ai/api/v1/chat/completions"
+    assert openrouter.api_key == "or-key"
+
+    monkeypatch.delenv("OLLAMA_BASE_URL", raising=False)
+    ollama = create_llm_client("ollama")
+    assert isinstance(ollama, OpenAICompatibleClient)
+    assert ollama.model_name == "qwen2.5-coder:7b"
+    assert ollama.base_url == "http://localhost:11434/v1/chat/completions"
+    assert ollama.api_key is None
+
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://127.0.0.1:11435/v1/chat/completions")
+    ollama_custom = create_llm_client("ollama", model="llama3.2")
+    assert isinstance(ollama_custom, OpenAICompatibleClient)
+    assert ollama_custom.model_name == "llama3.2"
+    assert ollama_custom.base_url == "http://127.0.0.1:11435/v1/chat/completions"
+
+    with pytest.raises(LLMError, match="Unknown LLM provider"):
+        create_llm_client("unknown-provider")

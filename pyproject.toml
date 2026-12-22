@@ -9,6 +9,9 @@ description = "Test-driven bug-fixing CLI agent in pure Python"
 requires-python = ">=3.11"
 dependencies = []
 
+[project.scripts]
+patchanvil = "patchanvil.cli:main"
+
 [dependency-groups]
 dev = ["pytest>=8.0", "ruff>=0.8"]
 
