@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from patchanvil.agent import AgentConfig, BugFixerAgent
-from patchanvil.llm import LLMResponse, MockLLMClient, TokenUsage, ToolCall
+from patchanvil.llm import LLMError, LLMResponse, MockLLMClient, TokenUsage, ToolCall
 
 
 def _make_repo(tmp_path: Path, *, buggy: bool = True) -> tuple[Path, Path, Path]:
@@ -279,3 +281,128 @@ def test_agent_ignores_narrowed_run_tests_and_handles_nudge_and_unknown_tool(
     assert "return a + b" in calc.read_text(encoding="utf-8")
     assert any(s.action == "assistant_message" for s in result.trace.steps)
     assert any(s.outcome == "error" and s.tool_name == "no_such_tool" for s in result.trace.steps)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"max_steps": 0},
+        {"max_steps": True},
+        {"max_tokens": 0},
+        {"timeout_seconds": float("nan")},
+        {"timeout_seconds": float("inf")},
+        {"timeout_seconds": -1.0},
+        {"timeout_seconds": True},
+        {"max_output_chars": -1},
+        {"max_output_chars": False},
+    ],
+)
+def test_agent_config_validation(kwargs: dict[str, object]) -> None:
+    with pytest.raises(ValueError):
+        AgentConfig(**kwargs)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("keep_changes", [True, False])
+def test_agent_rolls_back_dirty_edits_on_llm_error(tmp_path: Path, keep_changes: bool) -> None:
+    repo, calc, _ = _make_repo(tmp_path)
+    original = calc.read_text(encoding="utf-8")
+
+    def boom(messages: object, tools: object) -> LLMResponse:
+        if len(llm.history) == 1:
+            return LLMResponse(
+                tool_calls=(
+                    ToolCall(
+                        "edit_file",
+                        {
+                            "path": "src/calc.py",
+                            "old_text": "return a - b",
+                            "new_text": "return a * b",
+                        },
+                    ),
+                )
+            )
+        raise LLMError("provider crashed")
+
+    llm = MockLLMClient(boom)
+    with pytest.raises(LLMError, match="provider crashed"):
+        BugFixerAgent(repo, llm, AgentConfig(max_steps=4, keep_changes=keep_changes)).run()
+    assert calc.read_text(encoding="utf-8") == original
+
+
+def test_agent_clamps_run_tests_timeout_and_canonical_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from patchanvil import tools as tools_mod
+
+    seen_timeouts: list[float] = []
+    real_run_pytest = tools_mod.run_pytest
+
+    def spy_run_pytest(*args: object, **kwargs: object) -> object:
+        seen_timeouts.append(float(kwargs["timeout_seconds"]))  # type: ignore[arg-type]
+        return real_run_pytest(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(tools_mod, "run_pytest", spy_run_pytest)
+    repo, _, _ = _make_repo(tmp_path)
+    llm = MockLLMClient(
+        [
+            LLMResponse(
+                tool_calls=(
+                    ToolCall("run_tests", {"timeout_seconds": float("nan")}),
+                    ToolCall("run_tests", {"timeout_seconds": 9999}),
+                )
+            ),
+            LLMResponse(
+                tool_calls=(
+                    ToolCall("run_tests", {"test_target": "./tests/test_calc.py::test_add_zero"}),
+                )
+            ),
+        ]
+    )
+    result = BugFixerAgent(
+        repo,
+        llm,
+        AgentConfig(max_steps=2, timeout_seconds=5.0, test_target="tests/test_calc.py::test_add"),
+    ).run()
+    assert result.passed is False
+    assert seen_timeouts == [5.0, 5.0, 5.0]
+    assert any("ERROR (ValueError)" in m.content for m in llm.history[1])
+
+
+def test_agent_empty_diff_victory_guard(tmp_path: Path) -> None:
+    repo, _, _ = _make_repo(tmp_path)
+    confirm_called = False
+
+    def confirm(diff: str) -> bool:
+        nonlocal confirm_called
+        confirm_called = True
+        return True
+
+    # Pass a test_target that fails baseline, then let run_tests pass via flaky-style fix?
+    # Simpler: monkeypatch Toolbox.run_tests to fail baseline then pass without editing.
+    from patchanvil.sandbox import TestResult
+    from patchanvil.tools import Toolbox
+
+    calls = 0
+    real_run = Toolbox.run_tests
+
+    def flaky(
+        self: Toolbox, test_target: str | None = None, *, timeout_seconds: float | None = None
+    ) -> TestResult:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return real_run(self, test_target, timeout_seconds=timeout_seconds)
+        return TestResult(True, 0, "1 passed", "", False, False, 0.01, ("pytest",))
+
+    llm = MockLLMClient([LLMResponse(tool_calls=(ToolCall("run_tests", {}),))])
+    mp = pytest.MonkeyPatch()
+    mp.setattr(Toolbox, "run_tests", flaky)
+    try:
+        res = BugFixerAgent(repo, llm).run(confirm_apply=confirm)
+    finally:
+        mp.undo()
+
+    assert res.passed is True
+    assert res.applied is False
+    assert res.patch_diff == ""
+    assert confirm_called is False

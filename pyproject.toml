@@ -18,6 +18,10 @@ dev = ["pytest>=8.0", "ruff>=0.8"]
 [tool.hatch.build.targets.wheel]
 packages = ["src/patchanvil"]
 
+[tool.hatch.build.targets.wheel.force-include]
+"evals/benchmark.py" = "patchanvil/_evals/benchmark.py"
+"evals/tasks" = "patchanvil/_evals/tasks"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]

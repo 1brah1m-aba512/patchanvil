@@ -23,11 +23,14 @@ flowchart LR
 | Guardrail | Mechanism |
 | --- | --- |
 | **Workspace Confinement** | `Path.resolve()` checks reject empty paths, null bytes, absolute paths, `..` traversal, and symlinks escaping the target repository. |
-| **Anti-Cheat Test Lock** | `edit_file` blocks modifications to `tests/**`, `test_*.py`, `*_test.py`, and `conftest.py` using both logical and resolved paths. |
+| **Anti-Cheat Test & Config Lock** | `edit_file` blocks modifications to `tests/**`, `test/**`, `testing/**`, `test_*.py`, `*_test.py`, `*_tests.py`, `test.py`, `tests.py`, `conftest.py`, pytest/build/startup configs (`pyproject.toml`, `pytest.ini`, `sitecustomize.py`, `*.pth`, etc.), and hardlinks to them using both logical and resolved paths. |
+| **Secret & Env Isolation** | Repository tools block `.env*` (except `.env.example`/`.sample`/`.template`), private keys, `.git/`, and `.patchanvil/`; `pytest` runs with an allowlisted environment and `--rootdir`/`--confcutdir` confinement. |
 | **`pytest` Flag-Injection Defense** | Test targets are validated as repo-relative, prefixed with `./` if starting with `-`, and passed after `--` so targets cannot inject CLI flags. |
-| **Process-Group Timeouts** | Each `pytest` run executes in its own POSIX session (`start_new_session=True`), kills the entire process group on timeout, and caps combined output (40% head / 60% tail). |
-| **Two-Level Snapshot Rollback** | Original bytes are captured before the first edit. Invalid Python syntax (`ast.parse`) restores the file immediately; dry-runs, declined diffs, and exhausted runs restore the full baseline. |
+| **Process-Group Timeouts** | Each `pytest` run executes in its own POSIX session (`start_new_session=True`), drains pipes via bounded reader threads, kills the entire process group on timeout or interrupt, and caps combined output (40% head / 60% tail). |
+| **Two-Level Snapshot Rollback** | Original bytes are captured before the first edit. Pre-write Python `compile()` checks reject invalid syntax without mutating disk or snapshots; dry-runs, declined diffs, and exhausted/aborted runs restore the full baseline. |
 | **Step & Token Budget Caps** | `AgentConfig` enforces explicit `max_steps`, `max_tokens`, and `timeout_seconds` limits alongside bounded `read_file`, `search_code`, and `list_files` outputs. |
+
+> Note: v1 runs `pytest` locally as a subprocess without OS container or seccomp isolation. Only run `patchanvil` against repositories whose code and tests you trust.
 
 ## Quickstart
 
@@ -96,7 +99,7 @@ uv run patchanvil eval \
 | `ollama` | `OLLAMA_BASE_URL` (optional; no key required) | `qwen2.5-coder:7b` | `http://localhost:11434/v1/chat/completions` |
 | `mock` (`eval` only) | None | `mock-demo` | Offline deterministic double |
 
-API keys are passed in HTTP headers only and redacted (`[REDACTED]`) from HTTP and network error messages.
+API keys are passed in HTTP headers only, redirects and non-HTTP(S) schemes are blocked, and secrets (including URL-encoded variants and URL userinfo) are redacted (`[REDACTED]`) from HTTP and network error messages.
 
 ## Evaluation Suite & Benchmark
 

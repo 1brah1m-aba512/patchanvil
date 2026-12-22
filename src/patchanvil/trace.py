@@ -3,13 +3,35 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import secrets
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 _SAFE_RUN_ID = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _ensure_private_gitignore(output_dir: Path) -> None:
+    gitignore: Path | None = None
+    if output_dir.name == ".patchanvil":
+        gitignore = output_dir / ".gitignore"
+    elif output_dir.parent.name == ".patchanvil":
+        gitignore = output_dir.parent / ".gitignore"
+    if gitignore is not None and not gitignore.exists() and not gitignore.is_symlink():
+        gitignore.write_text("*\n", encoding="utf-8")
+
+
+def _write_private_text(path: Path, content: str) -> None:
+    if os.name == "posix":
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        os.chmod(path, 0o600)
+    else:
+        path.write_text(content, encoding="utf-8")
 
 
 @dataclass(frozen=True)
@@ -95,12 +117,16 @@ class RunTrace:
 
     def write(self, output_dir: Path, run_id: str | None = None) -> tuple[Path, Path]:
         """Write JSON and Markdown trace files into output_dir and return their paths."""
-        stem = run_id or datetime.now(UTC).strftime("run-%Y%m%dT%H%M%SZ")
+        stem = (
+            run_id
+            or f"{datetime.now(UTC).strftime('run-%Y%m%dT%H%M%SZ')}-{secrets.token_hex(3)}"
+        )
         if not _SAFE_RUN_ID.fullmatch(stem) or stem in {".", ".."}:
             raise ValueError(f"Invalid run_id: {run_id!r}")
         output_dir.mkdir(parents=True, exist_ok=True)
+        _ensure_private_gitignore(output_dir)
         json_path = output_dir / f"{stem}.json"
         md_path = output_dir / f"{stem}.md"
-        json_path.write_text(self.to_json() + "\n", encoding="utf-8")
-        md_path.write_text(self.to_markdown(), encoding="utf-8")
+        _write_private_text(json_path, self.to_json() + "\n")
+        _write_private_text(md_path, self.to_markdown())
         return json_path, md_path

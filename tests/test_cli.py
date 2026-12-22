@@ -231,3 +231,36 @@ def test_cli_eval_mock_and_console_script(capsys: pytest.CaptureFixture[str]) ->
     )
     assert proc.returncode == 0, proc.stderr
     assert "fix" in proc.stdout and "eval" in proc.stdout and "trace" in proc.stdout
+
+
+def test_cli_hardening_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _make_failing_repo(tmp_path)
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main(["fix", str(repo), "--dry-run", "--yes"])
+    assert exc_info.value.code == 2
+    capsys.readouterr()
+
+    for bad_timeout in ("nan", "inf", "-1", "0"):
+        assert cli.main(["fix", str(repo), "--timeout", bad_timeout, "--no-trace"]) == 2
+    capsys.readouterr()
+
+    assert cli._is_num(float("nan")) is False
+    assert cli._is_num(float("inf")) is False
+    assert cli._is_num(True) is False
+    assert cli._is_num(1.5) is True
+
+    monkeypatch.setattr(cli, "create_llm_client", lambda *a, **kw: _fix_llm())
+
+    def raise_os_error(self: object, output_dir: Path, run_id: str | None = None) -> tuple:
+        raise OSError("read-only fs")
+
+    monkeypatch.setattr(cli.RunTrace, "write", raise_os_error)
+    assert cli.main(["fix", str(repo), "--yes"]) == 2
+    assert "read-only fs" in capsys.readouterr().err
+
+    sys_path_before = list(sys.path)
+    mod = cli._load_eval_benchmark()
+    assert hasattr(mod, "main")
+    assert sys.path == sys_path_before

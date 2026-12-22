@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import ast
 import difflib
 import fnmatch
+import math
 import os
 import re
 from dataclasses import dataclass
@@ -12,10 +12,55 @@ from pathlib import Path, PurePosixPath
 
 from patchanvil.sandbox import TestResult, run_pytest
 
+_SENSITIVE_DIRS = frozenset({".git", ".patchanvil"})
 _IGNORED_DIRS = frozenset(
     {
-        ".git", "__pycache__", ".venv", "venv", ".pytest_cache", ".ruff_cache",
-        ".mypy_cache", ".patchanvil", "node_modules", "dist", "build",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".mypy_cache",
+        "node_modules",
+        "dist",
+        "build",
+    }
+)
+_ALLOWED_ENV_TEMPLATES = frozenset({".env.example", ".env.sample", ".env.template"})
+_SENSITIVE_FILENAMES = frozenset(
+    {
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+        ".pgpass",
+        ".htpasswd",
+        ".git-credentials",
+    }
+)
+_SENSITIVE_PATTERNS = (
+    "*.pem",
+    "*.key",
+    "*.p12",
+    "*.pfx",
+    "*.jks",
+    "id_rsa*",
+    "id_ed25519*",
+    "id_ecdsa*",
+    "id_dsa*",
+)
+_TEST_DIRS = frozenset({"test", "tests", "testing"})
+_TEST_FILENAMES = frozenset({"conftest.py", "test.py", "tests.py"})
+_PROTECTED_CONFIG_FILES = frozenset(
+    {
+        "pyproject.toml",
+        "pytest.ini",
+        ".pytest.ini",
+        "pytest.toml",
+        ".pytest.toml",
+        "setup.cfg",
+        "tox.ini",
+        "sitecustomize.py",
+        "usercustomize.py",
     }
 )
 
@@ -28,14 +73,18 @@ class PathEscapeError(GuardrailError):
     """Raised when a path escapes or violates confinement to the repository root."""
 
 
+class SensitivePathError(GuardrailError):
+    """Raised when attempting to access a sensitive or credential file."""
+
+
 class TestFileProtectedError(GuardrailError):
-    """Raised when attempting to modify a protected test file."""
+    """Raised when attempting to modify a protected test or configuration file."""
 
     __test__ = False
 
 
 class SyntaxValidationError(GuardrailError):
-    """Raised when an edit introduces invalid Python syntax (and is rolled back)."""
+    """Raised when an edit introduces invalid Python syntax."""
 
 
 def resolve_repo_path(repo_root: Path, rel_path: str) -> Path:
@@ -51,16 +100,78 @@ def resolve_repo_path(repo_root: Path, rel_path: str) -> Path:
     return resolved
 
 
+def _normalize_rel(rel_path: str) -> PurePosixPath:
+    return PurePosixPath(os.path.normpath(rel_path.replace("\\", "/")))
+
+
+def _matches_sensitive_pattern(rel: PurePosixPath) -> bool:
+    parts = [part.lower() for part in rel.parts]
+    if any(part in _SENSITIVE_DIRS for part in parts):
+        return True
+    if not parts:
+        return False
+    name = parts[-1]
+    if (name == ".env" or name.startswith(".env.")) and name not in _ALLOWED_ENV_TEMPLATES:
+        return True
+    if name in _SENSITIVE_FILENAMES:
+        return True
+    return any(fnmatch.fnmatchcase(name, pattern) for pattern in _SENSITIVE_PATTERNS)
+
+
+def _matches_ignored_dir_pattern(rel: PurePosixPath) -> bool:
+    return any(
+        part.lower() in _IGNORED_DIRS or part.lower().endswith(".egg-info") for part in rel.parts
+    )
+
+
 def _matches_test_pattern(rel: PurePosixPath) -> bool:
     parts = [part.lower() for part in rel.parts]
-    if any(part == "tests" for part in parts):
+    if any(part in _TEST_DIRS for part in parts):
         return True
     name = parts[-1] if parts else ""
     return (
-        name == "conftest.py"
+        name in _TEST_FILENAMES
         or fnmatch.fnmatchcase(name, "test_*.py")
         or fnmatch.fnmatchcase(name, "*_test.py")
+        or fnmatch.fnmatchcase(name, "*_tests.py")
     )
+
+
+def _matches_config_pattern(rel: PurePosixPath) -> bool:
+    name = rel.parts[-1].lower() if rel.parts else ""
+    return name in _PROTECTED_CONFIG_FILES or fnmatch.fnmatchcase(name, "*.pth")
+
+
+def _check_dual_path(
+    repo_root: Path,
+    rel_path: str,
+    resolved_path: Path | None,
+    matcher: object,
+) -> bool:
+    if matcher(_normalize_rel(rel_path)):  # type: ignore[operator]
+        return True
+    root = repo_root.resolve()
+    target = resolved_path.resolve() if resolved_path is not None else (root / rel_path).resolve()
+    if target.is_relative_to(root):
+        return bool(matcher(PurePosixPath(target.relative_to(root).as_posix())))  # type: ignore[operator]
+    return False
+
+
+def is_sensitive_path(
+    repo_root: Path,
+    rel_path: str,
+    resolved_path: Path | None = None,
+) -> bool:
+    """Return True if either the logical or resolved path points to a sensitive path."""
+    return _check_dual_path(repo_root, rel_path, resolved_path, _matches_sensitive_pattern)
+
+
+def _is_ignored_dir_path(
+    repo_root: Path,
+    rel_path: str,
+    resolved_path: Path | None = None,
+) -> bool:
+    return _check_dual_path(repo_root, rel_path, resolved_path, _matches_ignored_dir_pattern)
 
 
 def is_protected_test_path(
@@ -69,24 +180,37 @@ def is_protected_test_path(
     resolved_path: Path | None = None,
 ) -> bool:
     """Return True if either the logical or resolved path points to a protected test file."""
-    if _matches_test_pattern(PurePosixPath(os.path.normpath(rel_path.replace("\\", "/")))):
-        return True
-    root = repo_root.resolve()
-    target = resolved_path.resolve() if resolved_path is not None else (root / rel_path).resolve()
-    if target.is_relative_to(root):
-        return _matches_test_pattern(PurePosixPath(target.relative_to(root).as_posix()))
-    return False
+    return _check_dual_path(repo_root, rel_path, resolved_path, _matches_test_pattern)
+
+
+def _is_protected_config_path(
+    repo_root: Path,
+    rel_path: str,
+    resolved_path: Path | None = None,
+) -> bool:
+    return _check_dual_path(repo_root, rel_path, resolved_path, _matches_config_pattern)
+
+
+def _split_lines(text: str) -> list[str]:
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = normalized.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return lines
 
 
 def _unified_diff(rel_display: str, before: str, after: str) -> str:
-    return "".join(
-        difflib.unified_diff(
-            before.splitlines(keepends=True),
-            after.splitlines(keepends=True),
-            fromfile=f"a/{rel_display}",
-            tofile=f"b/{rel_display}",
-        )
-    )
+    out: list[str] = []
+    for line in difflib.unified_diff(
+        before.splitlines(keepends=True),
+        after.splitlines(keepends=True),
+        fromfile=f"a/{rel_display}",
+        tofile=f"b/{rel_display}",
+    ):
+        out.append(line)
+        if not line.endswith("\n"):
+            out.append("\n\\ No newline at end of file\n")
+    return "".join(out)
 
 
 def _is_binary_file(path: Path) -> bool:
@@ -119,18 +243,35 @@ class WorkspaceSnapshots:
 
     def restore_file(self, path: Path) -> bool:
         """Restore a single tracked file to its baseline bytes."""
-        key = path.resolve()
+        link_key = path.parent.resolve() / path.name
+        if link_key in self._baselines:
+            key = link_key
+        else:
+            key = path.resolve()
         if (baseline := self._baselines.get(key)) is None:
             return False
+        if key.is_symlink():
+            key.unlink()
         key.write_bytes(baseline)
         return True
 
     def restore_all(self) -> list[Path]:
         """Restore all tracked files to baseline bytes and clear snapshot tracking."""
-        restored = sorted(self._baselines)
-        for path in restored:
-            path.write_bytes(self._baselines[path])
-        self._baselines.clear()
+        restored: list[Path] = []
+        errors: list[str] = []
+        for path in sorted(self._baselines):
+            baseline = self._baselines[path]
+            try:
+                if path.is_symlink():
+                    path.unlink()
+                path.write_bytes(baseline)
+            except OSError as exc:
+                errors.append(f"{path}: {exc}")
+            else:
+                self._baselines.pop(path, None)
+                restored.append(path)
+        if errors:
+            raise OSError(f"Failed to restore {len(errors)} file(s): {'; '.join(errors)}")
         return restored
 
     def diff(self, repo_root: Path) -> str:
@@ -138,6 +279,8 @@ class WorkspaceSnapshots:
         root = repo_root.resolve()
         chunks: list[str] = []
         for path in sorted(self._baselines):
+            if path.is_symlink():
+                raise PathEscapeError(f"Tracked file replaced by symlink: {path}")
             baseline = self._baselines[path]
             current = path.read_bytes() if path.exists() else b""
             if current == baseline:
@@ -192,27 +335,86 @@ class Toolbox:
         self.python_executable = python_executable
         self.snapshots = WorkspaceSnapshots()
 
-    def _iter_files(self, base: Path) -> list[Path]:
-        if base.is_file():
-            return [base]
-        files: list[Path] = []
-        for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+    def _check_access(self, rel_path: str) -> Path:
+        target = resolve_repo_path(self.repo_root, rel_path)
+        if is_sensitive_path(self.repo_root, rel_path, target):
+            raise SensitivePathError(f"Access to sensitive path is forbidden: {rel_path}")
+        if _is_ignored_dir_path(self.repo_root, rel_path, target):
+            raise PathEscapeError(f"Access to ignored directory is forbidden: {rel_path}")
+        return target
+
+    def _check_hardlink_aliases(self, target: Path, rel_path: str) -> None:
+        st = target.stat()
+        if st.st_nlink <= 1:
+            return
+        target_id = (st.st_dev, st.st_ino)
+        for dirpath, dirnames, filenames in os.walk(self.repo_root, followlinks=False):
             dirnames[:] = sorted(
-                n for n in dirnames if n not in _IGNORED_DIRS and not n.endswith(".egg-info")
+                n
+                for n in dirnames
+                if n.lower() not in _IGNORED_DIRS and not n.lower().endswith(".egg-info")
             )
             parent = Path(dirpath)
             for name in sorted(filenames):
+                cand = parent / name
+                try:
+                    cst = cand.lstat()
+                except OSError:
+                    continue
+                if (cst.st_dev, cst.st_ino) != target_id:
+                    continue
+                rel_cand = cand.relative_to(self.repo_root).as_posix()
+                if is_sensitive_path(self.repo_root, rel_cand, cand):
+                    raise SensitivePathError(
+                        f"Editing hardlink to sensitive file is forbidden: {rel_path}"
+                    )
+                if is_protected_test_path(
+                    self.repo_root, rel_cand, cand
+                ) or _is_protected_config_path(self.repo_root, rel_cand, cand):
+                    raise TestFileProtectedError(
+                        f"Editing hardlink to protected file is forbidden: {rel_path}"
+                    )
+
+    def _iter_files(self, base: Path) -> list[Path]:
+        if base.is_file():
+            rel = base.relative_to(self.repo_root).as_posix()
+            if is_sensitive_path(self.repo_root, rel, base) or _is_ignored_dir_path(
+                self.repo_root, rel, base
+            ):
+                return []
+            return [base]
+        files: list[Path] = []
+        for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+            parent = Path(dirpath)
+            kept_dirs: list[str] = []
+            for name in sorted(dirnames):
+                cand_dir = parent / name
+                rel_dir = cand_dir.relative_to(self.repo_root).as_posix()
+                resolved_dir = cand_dir.resolve()
+                if is_sensitive_path(
+                    self.repo_root, rel_dir, resolved_dir
+                ) or _is_ignored_dir_path(self.repo_root, rel_dir, resolved_dir):
+                    continue
+                kept_dirs.append(name)
+            dirnames[:] = kept_dirs
+            for name in sorted(filenames):
                 candidate = parent / name
+                rel_cand = candidate.relative_to(self.repo_root).as_posix()
                 resolved = candidate.resolve()
-                if resolved.is_relative_to(self.repo_root) and resolved.is_file():
-                    files.append(candidate)
+                if not resolved.is_relative_to(self.repo_root) or not resolved.is_file():
+                    continue
+                if is_sensitive_path(
+                    self.repo_root, rel_cand, resolved
+                ) or _is_ignored_dir_path(self.repo_root, rel_cand, resolved):
+                    continue
+                files.append(candidate)
         return files
 
     def list_files(self, subpath: str = ".", *, max_entries: int = 200) -> list[str]:
         """List confined repository files under subpath, excluding ignored directories."""
         if max_entries <= 0:
             raise ValueError("max_entries must be positive")
-        base = resolve_repo_path(self.repo_root, subpath)
+        base = self._check_access(subpath)
         if not base.exists():
             raise FileNotFoundError(f"Path not found: {subpath}")
         return [p.relative_to(self.repo_root).as_posix() for p in self._iter_files(base)][
@@ -227,7 +429,7 @@ class Toolbox:
             raise ValueError("query must be non-empty")
         if max_matches <= 0:
             raise ValueError("max_matches must be positive")
-        base = resolve_repo_path(self.repo_root, subpath)
+        base = self._check_access(subpath)
         if not base.exists():
             raise FileNotFoundError(f"Path not found: {subpath}")
 
@@ -238,7 +440,7 @@ class Toolbox:
                 continue
             rel = path.relative_to(self.repo_root).as_posix()
             text = path.read_text(encoding="utf-8", errors="replace")
-            for lineno, line in enumerate(text.splitlines(), start=1):
+            for lineno, line in enumerate(_split_lines(text), start=1):
                 if (pattern.search(line) is not None) if pattern is not None else (query in line):
                     matches.append(SearchMatch(path=rel, line_number=lineno, line=line))
                     if len(matches) >= max_matches:
@@ -251,14 +453,16 @@ class Toolbox:
         """Read a bounded 1-indexed line slice from a confined repository file."""
         if start_line < 1 or max_lines < 1 or (end_line is not None and end_line < start_line):
             raise ValueError("Invalid line range arguments")
-        target = resolve_repo_path(self.repo_root, path)
+        target = self._check_access(path)
         if not target.exists():
             raise FileNotFoundError(f"File not found: {path}")
         if not target.is_file():
             raise IsADirectoryError(f"Path is not a file: {path}")
+        if _is_binary_file(target):
+            raise ValueError(f"Cannot read binary file: {path}")
 
         rel = target.relative_to(self.repo_root).as_posix()
-        lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = _split_lines(target.read_text(encoding="utf-8", errors="replace"))
         total = len(lines)
         if total == 0:
             return ReadFileResult(rel, 1, 0, 0, False, "")
@@ -278,20 +482,36 @@ class Toolbox:
     def edit_file(
         self, path: str, old_text: str, new_text: str, *, replace_all: bool = False
     ) -> EditResult:
-        """Replace exact text in a non-test file with snapshot capture and syntax rollback."""
-        target = resolve_repo_path(self.repo_root, path)
-        if is_protected_test_path(self.repo_root, path, target):
+        """Replace exact text in a non-test file with snapshot capture and syntax check."""
+        target = self._check_access(path)
+        if is_protected_test_path(self.repo_root, path, target) or _is_protected_config_path(
+            self.repo_root, path, target
+        ):
             raise TestFileProtectedError(f"Editing protected test file is forbidden: {path}")
         if not target.exists():
             raise FileNotFoundError(f"File not found: {path}")
         if not target.is_file():
             raise IsADirectoryError(f"Path is not a file: {path}")
+        self._check_hardlink_aliases(target, path)
+        if _is_binary_file(target):
+            raise ValueError(f"Cannot edit binary file: {path}")
         if not old_text:
             raise ValueError("old_text must be non-empty")
 
         rel = target.relative_to(self.repo_root).as_posix()
         prev_bytes = target.read_bytes()
-        original = prev_bytes.decode("utf-8")
+        try:
+            original = prev_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"File is not valid UTF-8 text: {path}") from exc
+        if (
+            original.count(old_text) == 0
+            and "\r\n" in original
+            and "\r\n" not in old_text
+            and "\n" in old_text
+        ):
+            old_text = old_text.replace("\n", "\r\n")
+            new_text = new_text.replace("\r\n", "\n").replace("\n", "\r\n")
         count = original.count(old_text)
         if count == 0:
             raise ValueError(f"old_text not found in {rel}")
@@ -306,36 +526,56 @@ class Toolbox:
             if replace_all
             else original.replace(old_text, new_text, 1)
         )
-        was_tracked = self.snapshots.is_tracked(target)
-        self.snapshots.capture(target)
-        target.write_bytes(updated.encode("utf-8"))
-        if target.suffix == ".py":
+        try:
+            updated_bytes = updated.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError(f"Replacement produces invalid UTF-8 text in {rel}: {exc}") from exc
+        if target.suffix.lower() == ".py":
             try:
-                ast.parse(updated, filename=rel)
-            except SyntaxError as exc:
-                target.write_bytes(prev_bytes)
-                if not was_tracked:
-                    self.snapshots.untrack(target)
-                raise SyntaxValidationError(
-                    f"Syntax error in {rel} (line {exc.lineno}): {exc.msg}"
-                ) from exc
+                compile(updated_bytes, rel, "exec")
+            except (SyntaxError, ValueError) as exc:
+                detail = (
+                    f"(line {exc.lineno}): {exc.msg}" if isinstance(exc, SyntaxError) else str(exc)
+                )
+                raise SyntaxValidationError(f"Syntax error in {rel} {detail}") from exc
 
+        self.snapshots.capture(target)
+        target.write_bytes(updated_bytes)
         return EditResult(rel, count if replace_all else 1, _unified_diff(rel, original, updated))
+
+    def normalize_test_target(self, test_target: str | None) -> str | None:
+        """Validate and normalize a repo-relative pytest target or nodeid."""
+        if test_target is None:
+            return None
+        if not isinstance(test_target, str) or not test_target or "\x00" in test_target:
+            raise PathEscapeError(f"Invalid test target: {test_target!r}")
+        path_part, sep, node_part = test_target.partition("::")
+        if "\x00" in node_part:
+            raise PathEscapeError(f"Invalid test target: {test_target!r}")
+        resolved = self._check_access(path_part)
+        rel = resolved.relative_to(self.repo_root).as_posix()
+        return f"{rel}{sep}{node_part}" if sep else rel
 
     def run_tests(
         self, test_target: str | None = None, *, timeout_seconds: float | None = None
     ) -> TestResult:
         """Run pytest confined to repo_root with optional validated test target."""
-        normalized: str | None = None
-        if test_target is not None:
-            path_part, sep, node_part = test_target.partition("::")
-            resolved = resolve_repo_path(self.repo_root, path_part)
-            rel = resolved.relative_to(self.repo_root).as_posix()
-            normalized = f"{rel}{sep}{node_part}" if sep else rel
+        normalized = self.normalize_test_target(test_target)
+        if timeout_seconds is None:
+            effective_timeout = self.timeout_seconds
+        else:
+            if (
+                isinstance(timeout_seconds, bool)
+                or not isinstance(timeout_seconds, (int, float))
+                or not math.isfinite(timeout_seconds)
+                or timeout_seconds <= 0
+            ):
+                raise ValueError("timeout_seconds must be a finite positive number")
+            effective_timeout = min(float(timeout_seconds), self.timeout_seconds)
         return run_pytest(
             self.repo_root,
             normalized,
-            timeout_seconds=self.timeout_seconds if timeout_seconds is None else timeout_seconds,
+            timeout_seconds=effective_timeout,
             max_output_chars=self.max_output_chars,
             python_executable=self.python_executable,
         )

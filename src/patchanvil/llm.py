@@ -3,18 +3,56 @@
 from __future__ import annotations
 
 import json
+import math
 import os
+import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections import defaultdict, deque
 from collections.abc import Callable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
 _GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 _OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1/chat/completions"
 _OLLAMA_BASE_URL = "http://localhost:11434/v1/chat/completions"
+_RETRYABLE_STATUS_CODES = frozenset({429, 502, 503, 504})
+_URL_USERINFO_RE = re.compile(r"(https?://)([^/?#@\s]+)@")
+_SENSITIVE_HEADER_MARKERS = ("auth", "key", "token", "secret", "cookie")
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> None:
+        return None
+
+
+def _build_default_opener() -> urllib.request.OpenerDirector:
+    director = urllib.request.OpenerDirector()
+    for handler in (
+        urllib.request.ProxyHandler(),
+        urllib.request.UnknownHandler(),
+        urllib.request.HTTPHandler(),
+        urllib.request.HTTPDefaultErrorHandler(),
+        urllib.request.HTTPSHandler(),
+        _NoRedirectHandler(),
+        urllib.request.HTTPErrorProcessor(),
+    ):
+        director.add_handler(handler)
+    return director
+
+
+_DEFAULT_OPENER = _build_default_opener()
 
 
 @dataclass(frozen=True)
@@ -22,6 +60,7 @@ class ToolCall:
     name: str
     arguments: dict[str, Any]
     call_id: str = ""
+    thought_signature: str = ""
 
 
 @dataclass(frozen=True)
@@ -103,11 +142,14 @@ def _build_gemini_payload(
             contents.append({"role": "user", "parts": [{"text": msg.content}]})
         elif msg.role == "assistant":
             parts: list[dict[str, Any]] = [{"text": msg.content}] if msg.content else []
-            parts.extend(
-                {"functionCall": {"name": tc.name, "args": tc.arguments}} for tc in msg.tool_calls
-            )
-            if parts:
-                contents.append({"role": "model", "parts": parts})
+            for tc in msg.tool_calls:
+                fc_part: dict[str, Any] = {"functionCall": {"name": tc.name, "args": tc.arguments}}
+                if tc.thought_signature:
+                    fc_part["thoughtSignature"] = tc.thought_signature
+                parts.append(fc_part)
+            if not parts:
+                parts = [{"text": "(empty)"}]
+            contents.append({"role": "model", "parts": parts})
         elif msg.role == "tool":
             part = {
                 "functionResponse": {"name": msg.tool_name, "response": {"output": msg.content}}
@@ -143,16 +185,22 @@ def _parse_gemini_response(data: Any) -> LLMResponse:
     for part in parts:
         if not isinstance(part, dict):
             continue
-        if isinstance(part.get("text"), str):
+        if part.get("thought") is not True and isinstance(part.get("text"), str):
             texts.append(part["text"])
         if "functionCall" in part:
             fc = part["functionCall"]
             if not isinstance(fc, dict) or not isinstance(fc.get("name"), str):
                 raise LLMError("Gemini API returned malformed functionCall")
-            args = fc.get("args", {})
+            raw_args = fc.get("args")
+            args = {} if raw_args is None else raw_args
             if not isinstance(args, dict):
                 raise LLMError("Gemini API functionCall args must be a JSON object")
-            calls.append(ToolCall(fc["name"], args, str(fc.get("id", ""))))
+            raw_id = fc.get("id")
+            call_id = "" if raw_id is None else str(raw_id)
+            sig = part.get("thoughtSignature")
+            calls.append(
+                ToolCall(fc["name"], args, call_id, sig if isinstance(sig, str) else "")
+            )
     meta = data.get("usageMetadata") if isinstance(data.get("usageMetadata"), dict) else {}
     usage = TokenUsage(
         int(meta.get("promptTokenCount") or 0),
@@ -162,8 +210,80 @@ def _parse_gemini_response(data: Any) -> LLMResponse:
     return LLMResponse("\n".join(texts), tuple(calls), usage)
 
 
-def _redact(text: str, secret: str | None) -> str:
-    return text.replace(secret, "[REDACTED]") if secret else text
+def _validate_http_url(url: str) -> urllib.parse.SplitResult:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        raise LLMError(f"Unsupported or invalid LLM URL scheme: {parsed.scheme!r}")
+    return parsed
+
+
+def _normalize_chat_completions_url(base_url: str) -> str:
+    cleaned = base_url.strip()
+    if not cleaned:
+        raise LLMError("base_url must be non-empty for OpenAICompatibleClient")
+    parsed = _validate_http_url(cleaned)
+    path = parsed.path.rstrip("/")
+    if path.endswith("/chat/completions"):
+        norm_path = path
+    elif path in {"", "/"}:
+        norm_path = "/v1/chat/completions"
+    elif path.endswith(("/v1", "/api/v1")):
+        norm_path = f"{path}/chat/completions"
+    else:
+        norm_path = f"{path}/chat/completions"
+    return urllib.parse.urlunsplit(
+        (parsed.scheme, parsed.netloc, norm_path, parsed.query, parsed.fragment)
+    )
+
+
+def _collect_secrets(
+    api_key: str | None, url: str, extra_headers: dict[str, str] | None = None
+) -> tuple[str, ...]:
+    found: list[str] = []
+    if api_key:
+        found.append(api_key)
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.username:
+        found.extend((parsed.username, urllib.parse.unquote(parsed.username)))
+    if parsed.password:
+        found.extend((parsed.password, urllib.parse.unquote(parsed.password)))
+    if extra_headers:
+        for name, value in extra_headers.items():
+            if value and any(marker in name.lower() for marker in _SENSITIVE_HEADER_MARKERS):
+                found.append(value)
+                parts = value.split(None, 1)
+                if len(parts) == 2 and parts[0].lower() in {"bearer", "basic"}:
+                    found.append(parts[1])
+    return tuple(found)
+
+
+def _redact(text: str, secrets: Sequence[str]) -> str:
+    result = _URL_USERINFO_RE.sub(r"\1[REDACTED]@", text)
+    variants: set[str] = set()
+    for secret in secrets:
+        if not secret:
+            continue
+        variants.add(secret)
+        variants.add(urllib.parse.quote(secret, safe=""))
+        variants.add(urllib.parse.quote_plus(secret))
+    for item in sorted(variants, key=len, reverse=True):
+        result = result.replace(item, "[REDACTED]")
+    return result
+
+
+def _parse_retry_after(headers: Any) -> float | None:
+    if headers is None or not hasattr(headers, "get"):
+        return None
+    raw = headers.get("Retry-After")
+    if raw is None:
+        return None
+    try:
+        delay = float(str(raw).strip())
+    except ValueError:
+        return None
+    if not math.isfinite(delay) or delay < 0:
+        return None
+    return min(delay, 60.0)
 
 
 def _post_json(
@@ -173,23 +293,43 @@ def _post_json(
     *,
     timeout_seconds: float,
     opener: Callable[..., Any],
-    secret: str | None,
+    secrets: Sequence[str],
     label: str,
+    max_retries: int = 3,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> Any:
+    _validate_http_url(url)
     body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=body, method="POST", headers=headers)
-    try:
-        with opener(req, timeout=timeout_seconds) as resp:
-            raw = resp.read()
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")[:500]
-        raise LLMError(f"{label} HTTP {exc.code}: {_redact(detail, secret)}") from exc
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise LLMError(f"{label} request failed: {_redact(str(exc), secret)}") from exc
+    retries = max(0, max_retries)
+    for attempt in range(retries + 1):
+        try:
+            with opener(req, timeout=timeout_seconds) as resp:
+                raw = resp.read()
+            break
+        except urllib.error.HTTPError as exc:
+            try:
+                raw_detail = (
+                    exc.read(65_536).decode("utf-8", errors="replace")
+                    if exc.fp is not None
+                    else str(exc.reason or "")
+                )
+                retry_after = _parse_retry_after(exc.headers)
+            finally:
+                with suppress(Exception):
+                    exc.close()
+            if exc.code in _RETRYABLE_STATUS_CODES and attempt < retries:
+                delay = retry_after if retry_after is not None else min(2.0**attempt, 16.0)
+                sleep(delay)
+                continue
+            detail = _redact(raw_detail, secrets)[:500]
+            raise LLMError(f"{label} HTTP {exc.code}: {detail}") from None
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise LLMError(f"{label} request failed: {_redact(str(exc), secrets)}") from None
     try:
         return json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
-        raise LLMError(f"{label} returned malformed JSON: {exc}") from exc
+        raise LLMError(f"{label} returned malformed JSON: {_redact(str(exc), secrets)}") from None
 
 
 def _build_openai_payload(
@@ -264,8 +404,10 @@ def _parse_openai_response(data: Any) -> LLMResponse:
         fn = item.get("function") if isinstance(item, dict) else None
         if not isinstance(fn, dict) or not isinstance(fn.get("name"), str) or not fn["name"]:
             raise LLMError("OpenAI-compatible API returned malformed tool call")
-        raw_args = fn.get("arguments", {})
-        if isinstance(raw_args, dict):
+        raw_args = fn.get("arguments")
+        if raw_args is None:
+            args: dict[str, Any] = {}
+        elif isinstance(raw_args, dict):
             args = raw_args
         elif isinstance(raw_args, str):
             try:
@@ -280,7 +422,8 @@ def _parse_openai_response(data: Any) -> LLMResponse:
                 )
         else:
             raise LLMError("OpenAI-compatible API tool call arguments must be a JSON object")
-        calls.append(ToolCall(fn["name"], args, str(item.get("id", ""))))
+        raw_id = item.get("id")
+        calls.append(ToolCall(fn["name"], args, "" if raw_id is None else str(raw_id)))
 
     meta = data.get("usage") if isinstance(data.get("usage"), dict) else {}
     usage = TokenUsage(
@@ -302,13 +445,23 @@ class GeminiClient:
         timeout_seconds: float = 30.0,
         temperature: float = 0.0,
         opener: Callable[..., Any] | None = None,
+        max_retries: int = 3,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         resolved = api_key if api_key is not None else os.environ.get("GEMINI_API_KEY")
         if not resolved:
             raise LLMError("Missing Gemini API key: pass api_key or set GEMINI_API_KEY")
         self.api_key, self.model_name = resolved, model_name
         self.timeout_seconds, self.temperature = timeout_seconds, temperature
-        self._opener = opener or urllib.request.urlopen
+        self._opener = opener or _DEFAULT_OPENER.open
+        self._max_retries = max_retries
+        self._sleep = sleep
+
+    def __repr__(self) -> str:
+        return (
+            f"GeminiClient(model_name={self.model_name!r}, api_key='[REDACTED]', "
+            f"timeout_seconds={self.timeout_seconds!r})"
+        )
 
     def generate(
         self, messages: Sequence[Message], tools: Sequence[dict[str, Any]]
@@ -317,9 +470,17 @@ class GeminiClient:
         url = f"{_GEMINI_BASE_URL}/{model}:generateContent"
         payload = _build_gemini_payload(messages, tools, self.temperature)
         headers = {"Content-Type": "application/json", "x-goog-api-key": self.api_key}
+        secrets = _collect_secrets(self.api_key, url, headers)
         data = _post_json(
-            url, payload, headers, timeout_seconds=self.timeout_seconds,
-            opener=self._opener, secret=self.api_key, label="Gemini API",
+            url,
+            payload,
+            headers,
+            timeout_seconds=self.timeout_seconds,
+            opener=self._opener,
+            secrets=secrets,
+            label="Gemini API",
+            max_retries=self._max_retries,
+            sleep=self._sleep,
         )
         return _parse_gemini_response(data)
 
@@ -337,13 +498,24 @@ class OpenAICompatibleClient:
         temperature: float = 0.0,
         extra_headers: dict[str, str] | None = None,
         opener: Callable[..., Any] | None = None,
+        max_retries: int = 3,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
-        if not base_url:
-            raise LLMError("base_url must be non-empty for OpenAICompatibleClient")
-        self.model_name, self.base_url, self.api_key = model_name, base_url, api_key
+        normalized_url = _normalize_chat_completions_url(base_url)
+        self.model_name, self.base_url, self.api_key = model_name, normalized_url, api_key
         self.timeout_seconds, self.temperature = timeout_seconds, temperature
         self.extra_headers = dict(extra_headers) if extra_headers else {}
-        self._opener = opener or urllib.request.urlopen
+        self._opener = opener or _DEFAULT_OPENER.open
+        self._max_retries = max_retries
+        self._sleep = sleep
+
+    def __repr__(self) -> str:
+        safe_url = _URL_USERINFO_RE.sub(r"\1[REDACTED]@", self.base_url)
+        key_repr = "'[REDACTED]'" if self.api_key else "None"
+        return (
+            f"OpenAICompatibleClient(model_name={self.model_name!r}, base_url={safe_url!r}, "
+            f"api_key={key_repr}, timeout_seconds={self.timeout_seconds!r})"
+        )
 
     def generate(
         self, messages: Sequence[Message], tools: Sequence[dict[str, Any]]
@@ -352,9 +524,17 @@ class OpenAICompatibleClient:
         headers = {"Content-Type": "application/json", **self.extra_headers}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
+        secrets = _collect_secrets(self.api_key, self.base_url, headers)
         data = _post_json(
-            self.base_url, payload, headers, timeout_seconds=self.timeout_seconds,
-            opener=self._opener, secret=self.api_key, label="OpenAI-compatible API",
+            self.base_url,
+            payload,
+            headers,
+            timeout_seconds=self.timeout_seconds,
+            opener=self._opener,
+            secrets=secrets,
+            label="OpenAI-compatible API",
+            max_retries=self._max_retries,
+            sleep=self._sleep,
         )
         return _parse_openai_response(data)
 

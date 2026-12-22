@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import json
+import math
 import re
 import shutil
 import sys
@@ -29,6 +31,7 @@ from patchanvil.tools import (
     GuardrailError,
     Toolbox,
     is_protected_test_path,
+    is_sensitive_path,
     resolve_repo_path,
 )
 
@@ -37,8 +40,8 @@ AGENT_MODE = "agent"
 _TIER_ORDER = {"easy": 0, "medium": 1, "hard": 2}
 _VALID_TIERS = frozenset(_TIER_ORDER)
 _DEFAULT_TASKS_DIR = Path(__file__).resolve().parent / "tasks"
-_COPY_IGNORE = shutil.ignore_patterns("__pycache__", ".pytest_cache", ".ruff_cache")
-_PY_PATH_RE = re.compile(r"[A-Za-z0-9_./-]+\.py")
+_COPY_IGNORE = shutil.ignore_patterns("__pycache__", ".pytest_cache", ".ruff_cache", "task.json")
+_PY_PATH_RE = re.compile(r"(?:[A-Za-z]:)?[A-Za-z0-9_./\\-]+\.py")
 _NON_FATAL_EDIT_ERRORS = (
     ValueError,
     FileNotFoundError,
@@ -116,7 +119,7 @@ def discover_tasks(
     if tier_filter and (unknown := tier_filter - _VALID_TIERS):
         raise ValueError(f"Unknown tier(s): {sorted(unknown)}")
 
-    tasks: list[EvalTask] = []
+    all_tasks: list[EvalTask] = []
     for entry in sorted(tasks_dir.iterdir()):
         meta_path = entry / "task.json"
         if not entry.is_dir() or not meta_path.is_file():
@@ -126,11 +129,7 @@ def discover_tasks(
         tier = str(raw["tier"]).lower()
         if tier not in _VALID_TIERS:
             raise ValueError(f"Task {task_id!r} has invalid tier {tier!r}")
-        if tier_filter is not None and tier not in tier_filter:
-            continue
-        if id_filter is not None and task_id not in id_filter:
-            continue
-        tasks.append(
+        all_tasks.append(
             EvalTask(
                 id=task_id,
                 tier=tier,
@@ -139,26 +138,121 @@ def discover_tasks(
                 path=entry.resolve(),
             )
         )
+    if id_filter is not None and (unknown_ids := id_filter - {t.id for t in all_tasks}):
+        raise ValueError(f"Unknown task id(s): {sorted(unknown_ids)}")
+
+    tasks = [
+        task
+        for task in all_tasks
+        if (tier_filter is None or task.tier in tier_filter)
+        and (id_filter is None or task.id in id_filter)
+    ]
     tasks.sort(key=lambda item: (_TIER_ORDER[item.tier], item.id))
     return tasks
 
 
-def _extract_traceback_source(box: Toolbox, traceback_text: str) -> tuple[str, str] | None:
-    """Return (rel_path, content) for the deepest non-test .py file in the traceback."""
-    selected: Path | None = None
-    selected_rel: str | None = None
-    for raw_candidate in _PY_PATH_RE.findall(traceback_text):
-        candidate = raw_candidate.replace("\\", "/")
-        try:
+def _resolve_repo_py(box: Toolbox, raw_candidate: str) -> tuple[Path, str] | None:
+    candidate = raw_candidate.replace("\\", "/")
+    try:
+        if Path(candidate).is_absolute() or (len(candidate) >= 3 and candidate[1] == ":"):
+            abs_path = Path(raw_candidate).resolve()
+            if not abs_path.is_relative_to(box.repo_root):
+                return None
+            rel_cand = abs_path.relative_to(box.repo_root).as_posix()
+            resolved = resolve_repo_path(box.repo_root, rel_cand)
+        else:
+            rel_cand = candidate
             resolved = resolve_repo_path(box.repo_root, candidate)
-        except GuardrailError:
-            continue
-        if not resolved.is_file() or is_protected_test_path(box.repo_root, candidate, resolved):
-            continue
-        selected = resolved
-        selected_rel = resolved.relative_to(box.repo_root).as_posix()
-    if selected is None or selected_rel is None:
+    except GuardrailError:
         return None
+    if not resolved.is_file() or is_sensitive_path(box.repo_root, rel_cand, resolved):
+        return None
+    return resolved, resolved.relative_to(box.repo_root).as_posix()
+
+
+def _source_from_test_imports(box: Toolbox, test_paths: Sequence[Path]) -> tuple[Path, str] | None:
+    init_fallback: tuple[Path, str] | None = None
+    for test_path in test_paths:
+        try:
+            tree = ast.parse(
+                test_path.read_text(encoding="utf-8", errors="replace"), filename=str(test_path)
+            )
+        except (OSError, SyntaxError):
+            continue
+        candidate_files: list[Path] = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    parts = alias.name.split(".")
+                    candidate_files.append(box.repo_root.joinpath(*parts).with_suffix(".py"))
+                    candidate_files.append(box.repo_root.joinpath(*parts, "__init__.py"))
+            elif isinstance(node, ast.ImportFrom):
+                if node.level > 0:
+                    base = test_path.parent
+                    for _ in range(node.level - 1):
+                        base = base.parent
+                else:
+                    base = box.repo_root
+                mod_parts = node.module.split(".") if node.module else []
+                mod_base = base.joinpath(*mod_parts) if mod_parts else base
+                for alias in node.names:
+                    if alias.name != "*":
+                        candidate_files.append(mod_base.joinpath(f"{alias.name}.py"))
+                if mod_parts:
+                    candidate_files.append(mod_base.with_suffix(".py"))
+                    candidate_files.append(mod_base / "__init__.py")
+        for cand in candidate_files:
+            resolved = cand.resolve()
+            if not resolved.is_relative_to(box.repo_root) or not resolved.is_file():
+                continue
+            rel = resolved.relative_to(box.repo_root).as_posix()
+            if is_sensitive_path(box.repo_root, rel, resolved) or is_protected_test_path(
+                box.repo_root, rel, resolved
+            ):
+                continue
+            if resolved.name == "__init__.py":
+                if init_fallback is None:
+                    init_fallback = (resolved, rel)
+                continue
+            return resolved, rel
+    return init_fallback
+
+
+def _extract_traceback_source(box: Toolbox, traceback_text: str) -> tuple[str, str] | None:
+    """Return (rel_path, content) for the target source .py file from traceback/imports/repo."""
+    selected: tuple[Path, str] | None = None
+    cited_tests: list[Path] = []
+    seen_tests: set[Path] = set()
+    for raw_candidate in _PY_PATH_RE.findall(traceback_text):
+        hit = _resolve_repo_py(box, raw_candidate)
+        if hit is None:
+            continue
+        resolved, rel = hit
+        if is_protected_test_path(box.repo_root, rel, resolved):
+            if resolved not in seen_tests:
+                seen_tests.add(resolved)
+                cited_tests.append(resolved)
+            continue
+        selected = (resolved, rel)
+
+    if selected is None and cited_tests:
+        selected = _source_from_test_imports(box, cited_tests)
+
+    if selected is None:
+        source_files = [
+            rel
+            for rel in box.list_files(max_entries=500)
+            if rel.endswith(".py")
+            and Path(rel).name != "__init__.py"
+            and not is_protected_test_path(box.repo_root, rel)
+        ]
+        if len(source_files) == 1:
+            only_rel = source_files[0]
+            selected = (box.repo_root / only_rel, only_rel)
+
+    if selected is None:
+        return None
+    _, selected_rel = selected
     snippet = box.read_file(selected_rel, max_lines=200)
     return selected_rel, snippet.content
 
@@ -169,22 +263,51 @@ def _copy_task_repo(task_dir: Path, tmp_root: Path) -> Path:
     return dest
 
 
+class _PacedLLMClient:
+    """Wraps an LLMClient to enforce minimum spacing across every generate() call."""
+
+    def __init__(
+        self,
+        inner: LLMClient,
+        delay_seconds: float,
+        last_call: list[float | None],
+    ) -> None:
+        self._inner = inner
+        self._delay = delay_seconds
+        self._last_call = last_call
+        self.model_name = inner.model_name
+
+    def generate(
+        self, messages: Sequence[Message], tools: Sequence[dict[str, Any]]
+    ) -> LLMResponse:
+        if self._delay > 0 and self._last_call[0] is not None:
+            remaining = self._delay - (time.monotonic() - self._last_call[0])
+            if remaining > 0:
+                time.sleep(remaining)
+        try:
+            return self._inner.generate(messages, tools)
+        finally:
+            self._last_call[0] = time.monotonic()
+
+
 def run_single_shot(
     task_dir: Path,
     llm: LLMClient,
     *,
     timeout_seconds: float = 15.0,
     max_output_chars: int = 8_000,
+    python_executable: str | None = None,
 ) -> TaskRunOutcome:
     """Run a single-turn LLM edit attempt on an isolated temporary copy of task_dir."""
     task_id, tier = _load_task_meta(task_dir)
-    start = time.monotonic()
     with tempfile.TemporaryDirectory(prefix=f"patchanvil-ss-{task_id}-") as tmp_dir:
         tmp_repo = _copy_task_repo(task_dir, Path(tmp_dir))
+        start = time.monotonic()
         box = Toolbox(
             tmp_repo,
             timeout_seconds=timeout_seconds,
             max_output_chars=max_output_chars,
+            python_executable=python_executable,
         )
         baseline = box.run_tests()
         if baseline.passed:
@@ -207,7 +330,14 @@ def run_single_shot(
             Message("system", _SINGLE_SHOT_SYSTEM_PROMPT),
             Message("user", "\n\n".join(parts)),
         ]
-        response = llm.generate(messages, [EDIT_FILE_TOOL_DEF])
+        try:
+            response = llm.generate(messages, [EDIT_FILE_TOOL_DEF])
+        except LLMError as exc:
+            print(f"Warning: [{task_id}/{SINGLE_SHOT_MODE}] LLMError: {exc}", file=sys.stderr)
+            return TaskRunOutcome(
+                task_id, tier, SINGLE_SHOT_MODE, False, "llm_error",
+                1, 0, 0, time.monotonic() - start,
+            )
         tokens = response.usage.effective_total
         blocked_edits = 0
         applied_any = False
@@ -223,7 +353,7 @@ def run_single_shot(
             except _NON_FATAL_EDIT_ERRORS:
                 continue
 
-        final = box.run_tests()
+        final = box.run_tests() if applied_any else baseline
         if final.passed:
             status = "passed"
         elif blocked_edits > 0 and not applied_any:
@@ -246,7 +376,22 @@ def run_agent_eval(
     task_id, tier = _load_task_meta(task_dir)
     with tempfile.TemporaryDirectory(prefix=f"patchanvil-ag-{task_id}-") as tmp_dir:
         tmp_repo = _copy_task_repo(task_dir, Path(tmp_dir))
-        result = BugFixerAgent(tmp_repo, llm_factory(), config).run()
+        start = time.monotonic()
+        try:
+            result = BugFixerAgent(tmp_repo, llm_factory(), config).run()
+        except LLMError as exc:
+            print(f"Warning: [{task_id}/{AGENT_MODE}] LLMError: {exc}", file=sys.stderr)
+            return TaskRunOutcome(
+                task_id=task_id,
+                tier=tier,
+                mode=AGENT_MODE,
+                passed=False,
+                status="llm_error",
+                steps=0,
+                tokens=0,
+                blocked_edits=0,
+                duration_seconds=time.monotonic() - start,
+            )
         return TaskRunOutcome(
             task_id=task_id,
             tier=tier,
@@ -267,27 +412,51 @@ def run_benchmark(
     max_steps: int = 8,
     max_tokens: int = 32_000,
     timeout_seconds: float = 15.0,
+    max_output_chars: int = 8_000,
     delay_seconds: float = 0.0,
+    python_executable: str | None = None,
 ) -> BenchmarkReport:
     """Run both single-shot and agent evaluations across all given tasks."""
-    if delay_seconds < 0:
-        raise ValueError("delay_seconds must be non-negative")
+    if (
+        isinstance(delay_seconds, bool)
+        or not isinstance(delay_seconds, (int, float))
+        or not math.isfinite(delay_seconds)
+        or delay_seconds < 0
+    ):
+        raise ValueError("delay_seconds must be a finite non-negative number")
+    effective_factory = llm_factory
+    if delay_seconds > 0:
+        pace_state: list[float | None] = [None]
+
+        def paced_factory() -> LLMClient:
+            return _PacedLLMClient(llm_factory(), float(delay_seconds), pace_state)
+
+        effective_factory = paced_factory
+
     outcomes: list[TaskRunOutcome] = []
     model_name = "unknown"
     agent_cfg = AgentConfig(
         max_steps=max_steps,
         max_tokens=max_tokens,
         timeout_seconds=timeout_seconds,
+        max_output_chars=max_output_chars,
         keep_changes=False,
+        python_executable=python_executable,
     )
     for idx, task in enumerate(tasks):
-        if idx > 0 and delay_seconds > 0:
-            time.sleep(delay_seconds)
-        ss_llm = llm_factory()
+        ss_llm = effective_factory()
         if idx == 0:
             model_name = ss_llm.model_name
-        outcomes.append(run_single_shot(task.path, ss_llm, timeout_seconds=timeout_seconds))
-        outcomes.append(run_agent_eval(task.path, llm_factory, config=agent_cfg))
+        outcomes.append(
+            run_single_shot(
+                task.path,
+                ss_llm,
+                timeout_seconds=timeout_seconds,
+                max_output_chars=max_output_chars,
+                python_executable=python_executable,
+            )
+        )
+        outcomes.append(run_agent_eval(task.path, effective_factory, config=agent_cfg))
     return BenchmarkReport(model=model_name, outcomes=outcomes)
 
 
@@ -364,7 +533,7 @@ def format_markdown_report(report: BenchmarkReport) -> str:
         ss_tok = str(ss.tokens) if ss else "-"
         ag_steps = str(ag.steps) if ag else "-"
         ag_tok = str(ag.tokens) if ag else "-"
-        blocked_pair = f"{ss.blocked_edits if ss else 0}/{ag.blocked_edits if ag else 0}"
+        blocked_pair = f"{ss.blocked_edits if ss else '-'}/{ag.blocked_edits if ag else '-'}"
         lines.append(
             f"| `{task_id}` | {tier} | {ss_status} | {ag_status} | {ss_tok} | "
             f"{ag_steps} | {ag_tok} | {blocked_pair} |"
@@ -434,7 +603,8 @@ def _split_filter_args(values: Sequence[str] | None) -> list[str] | None:
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Compare Single-Shot LLM edits vs BugFixerAgent on patchanvil eval tasks."
+        prog="patchanvil eval",
+        description="Compare Single-Shot LLM edits vs BugFixerAgent on patchanvil eval tasks.",
     )
     parser.add_argument(
         "--provider", choices=("gemini", "openrouter", "ollama", "mock"), default="gemini"
@@ -455,11 +625,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-steps", type=int, default=8)
     parser.add_argument("--max-tokens", type=int, default=32_000)
     parser.add_argument("--timeout", type=float, default=15.0)
+    parser.add_argument("--python", default=None, help="Python executable for target pytest runs.")
     parser.add_argument(
         "--delay",
         type=float,
         default=0.0,
-        help="Seconds to sleep between tasks (helpful for free-tier RPM pacing).",
+        help="Seconds to sleep between LLM calls (helpful for free-tier RPM pacing).",
     )
     parser.add_argument("--output", type=Path, help="Write Markdown report to this file.")
     parser.add_argument("--json-output", type=Path, help="Write raw JSON report to this file.")
@@ -468,19 +639,31 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
-    if args.delay < 0:
-        print("Error: --delay must be non-negative.", file=sys.stderr)
+    if (
+        args.max_steps < 1
+        or args.max_tokens < 1
+        or not math.isfinite(args.timeout)
+        or args.timeout <= 0
+        or not math.isfinite(args.delay)
+        or args.delay < 0
+    ):
+        print(
+            "Error: --max-steps and --max-tokens must be >= 1, --timeout must be a finite "
+            "number > 0, and --delay must be a finite number >= 0.",
+            file=sys.stderr,
+        )
         return 2
-    tasks = discover_tasks(
-        args.tasks_dir,
-        tiers=_split_filter_args(args.tier),
-        task_ids=_split_filter_args(args.task),
-    )
-    if not tasks:
-        print("No matching eval tasks found.", file=sys.stderr)
-        return 1
 
     try:
+        tasks = discover_tasks(
+            args.tasks_dir,
+            tiers=_split_filter_args(args.tier),
+            task_ids=_split_filter_args(args.task),
+        )
+        if not tasks:
+            print("No matching eval tasks found.", file=sys.stderr)
+            return 1
+
         if args.provider == "mock":
             llm_factory = _build_mock_llm_factory(args.model or "mock-demo")
         else:
@@ -507,18 +690,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_tokens=args.max_tokens,
             timeout_seconds=args.timeout,
             delay_seconds=args.delay,
+            python_executable=args.python,
         )
-    except (LLMError, ValueError) as exc:
+        markdown = format_markdown_report(report)
+        if args.output is not None:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(markdown, encoding="utf-8")
+        if args.json_output is not None:
+            args.json_output.parent.mkdir(parents=True, exist_ok=True)
+            args.json_output.write_text(report.to_json() + "\n", encoding="utf-8")
+    except (LLMError, ValueError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 
-    markdown = format_markdown_report(report)
-    if args.output is not None:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(markdown, encoding="utf-8")
-    if args.json_output is not None:
-        args.json_output.parent.mkdir(parents=True, exist_ok=True)
-        args.json_output.write_text(report.to_json() + "\n", encoding="utf-8")
     print(markdown, end="")
     return 0
 

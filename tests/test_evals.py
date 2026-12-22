@@ -9,15 +9,24 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from evals.benchmark import (
     AGENT_MODE,
     SINGLE_SHOT_MODE,
+    BenchmarkReport,
+    TaskRunOutcome,
+    _extract_traceback_source,
     discover_tasks,
     format_markdown_report,
+    run_agent_eval,
     run_benchmark,
+    run_single_shot,
 )
-from patchanvil.llm import LLMResponse, Message, MockLLMClient, TokenUsage, ToolCall
+from evals.benchmark import main as eval_main
+from patchanvil.llm import LLMError, LLMResponse, Message, MockLLMClient, TokenUsage, ToolCall
 from patchanvil.sandbox import run_pytest
+from patchanvil.tools import Toolbox
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _TASKS_DIR = _REPO_ROOT / "evals" / "tasks"
@@ -209,3 +218,88 @@ def test_benchmark_cli_mock_mode_smoke() -> None:
     assert "## Overall Comparison" in proc.stdout
     assert "Blocked Invalid/Cheat Edits" in proc.stdout
     assert "easy_01_off_by_one" in proc.stdout
+
+
+def test_eval_excludes_task_json_and_extracts_source_for_all_15_tasks(tmp_path: Path) -> None:
+    tasks = discover_tasks(_TASKS_DIR)
+    seen_files_ss: list[str] = []
+
+    def inspect_ss(messages: Sequence[Message], tools: Sequence[dict[str, Any]]) -> LLMResponse:
+        seen_files_ss.append(next(m.content for m in messages if m.role == "user"))
+        return LLMResponse(text="noop")
+
+    run_single_shot(tasks[0].path, MockLLMClient(inspect_ss))
+    assert seen_files_ss and "task.json" not in seen_files_ss[0]
+
+    seen_files_ag: list[str] = []
+
+    def inspect_ag(messages: Sequence[Message], tools: Sequence[dict[str, Any]]) -> LLMResponse:
+        seen_files_ag.append(next(m.content for m in messages if m.role == "user"))
+        return LLMResponse(text="noop")
+
+    run_agent_eval(tasks[0].path, lambda: MockLLMClient(inspect_ag))
+    assert seen_files_ag and "task.json" not in seen_files_ag[0]
+
+    for task in tasks:
+        copy_dir = tmp_path / task.id
+        shutil.copytree(
+            task.path,
+            copy_dir,
+            ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache", "task.json"),
+        )
+        box = Toolbox(copy_dir)
+        baseline = box.run_tests(timeout_seconds=15.0)
+        hit = _extract_traceback_source(box, baseline.combined_output)
+        assert hit is not None, f"{task.id} returned None from _extract_traceback_source"
+        assert hit[0].endswith(".py")
+        assert hit[1]
+
+
+def test_eval_llm_error_resilience_pacing_and_cli_validation(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tasks = discover_tasks(
+        _TASKS_DIR, task_ids=("easy_01_off_by_one", "easy_02_empty_stats")
+    )
+    calls = 0
+
+    def flaky_factory() -> MockLLMClient:
+        def respond(messages: Sequence[Message], tools: Sequence[dict[str, Any]]) -> LLMResponse:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise LLMError("transient failure")
+            return LLMResponse(text="ok")
+
+        return MockLLMClient(respond, model_name="mock-flaky")
+
+    sleeps: list[float] = []
+    real_sleep = __import__("time").sleep
+    monkeypatch.setattr("time.sleep", lambda s: sleeps.append(s))
+    try:
+        report = run_benchmark(tasks, flaky_factory, max_steps=1, delay_seconds=0.5)
+    finally:
+        monkeypatch.setattr("time.sleep", real_sleep)
+
+    assert len(report.outcomes) == 4
+    assert report.outcomes[0].status == "llm_error"
+    assert report.outcomes[0].passed is False
+    assert all(o.status != "llm_error" for o in report.outcomes[1:])
+    assert len(sleeps) >= 3
+
+    with pytest.raises(ValueError, match="Unknown task id"):
+        discover_tasks(_TASKS_DIR, task_ids=("no_such_task",))
+
+    assert eval_main(["--provider", "mock", "--task", "no_such_task"]) == 2
+    assert eval_main(["--provider", "mock", "--timeout", "nan"]) == 2
+    assert eval_main(["--provider", "mock", "--delay", "-1"]) == 2
+    assert eval_main(["--provider", "mock", "--max-steps", "0"]) == 2
+    capsys.readouterr()
+
+    partial_report = BenchmarkReport(
+        model="m",
+        outcomes=[
+            TaskRunOutcome("t1", "easy", SINGLE_SHOT_MODE, False, "failed", 1, 10, 2, 0.1)
+        ],
+    )
+    assert "| 2/- |" in format_markdown_report(partial_report)

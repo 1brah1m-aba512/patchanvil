@@ -90,3 +90,33 @@ def test_run_trace_markdown_no_diff_and_write(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="Invalid run_id"):
         trace.write(out_dir, run_id="../escape")
+
+
+def test_run_trace_unique_ids_private_perms_and_scoped_gitignore(tmp_path: Path) -> None:
+    import os
+    import stat
+
+    trace = _sample_trace()
+    pa_dir = tmp_path / "repo" / ".patchanvil" / "traces"
+    j1, m1 = trace.write(pa_dir)
+    j2, m2 = trace.write(pa_dir)
+    assert j1 != j2 and m1 != m2
+    assert (pa_dir.parent / ".gitignore").read_text(encoding="utf-8") == "*\n"
+
+    if os.name == "posix":
+        assert stat.S_IMODE(j1.stat().st_mode) == 0o600
+        assert stat.S_IMODE(m1.stat().st_mode) == 0o600
+        j1.chmod(0o644)
+        trace.write(pa_dir, run_id=j1.stem)
+        assert stat.S_IMODE(j1.stat().st_mode) == 0o600
+
+    # Custom trace dir must not touch parent .gitignore
+    custom_dir = tmp_path / "custom" / "traces"
+    trace.write(custom_dir, run_id="custom-1")
+    assert not (custom_dir / ".gitignore").exists()
+    assert not (custom_dir.parent / ".gitignore").exists()
+
+    # Writing directly inside .patchanvil writes .patchanvil/.gitignore
+    direct_pa = tmp_path / "other" / ".patchanvil"
+    trace.write(direct_pa, run_id="direct-1")
+    assert (direct_pa / ".gitignore").read_text(encoding="utf-8") == "*\n"

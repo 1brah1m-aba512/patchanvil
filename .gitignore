@@ -8,4 +8,12 @@ dist/
 build/
 *.egg-info/
 .env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+*.pem
+*.key
+benchmark_report.md
+benchmark_report.json
 .patchanvil/

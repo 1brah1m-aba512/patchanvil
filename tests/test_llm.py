@@ -394,3 +394,221 @@ def test_create_llm_client_providers(monkeypatch: pytest.MonkeyPatch) -> None:
 
     with pytest.raises(LLMError, match="Unknown LLM provider"):
         create_llm_client("unknown-provider")
+
+
+def test_default_opener_blocks_302_redirect_and_file_scheme() -> None:
+    import http.server
+    import threading
+
+    steal_hits: list[str] = []
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            if self.path == "/v1/chat/completions":
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{port}/steal")
+                self.end_headers()
+                return
+            steal_hits.append(self.headers.get("Authorization", ""))
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:
+            return None
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        client = OpenAICompatibleClient(
+            model_name="m",
+            base_url=f"http://127.0.0.1:{port}/v1/chat/completions",
+            api_key="super-secret-redirect-key",
+            max_retries=2,
+        )
+        with pytest.raises(LLMError, match="HTTP 302"):
+            client.generate([Message("user", "hi")], [])
+        assert steal_hits == []
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    with pytest.raises(LLMError, match="scheme"):
+        OpenAICompatibleClient("m", "file:///etc/passwd")
+
+
+def test_redaction_boundary_url_encoded_userinfo_headers_cause_and_repr() -> None:
+    import urllib.parse
+
+    secret = "sk/test+secret=token!"
+    encoded = urllib.parse.quote(secret, safe="")
+    plus_encoded = urllib.parse.quote_plus(secret)
+    header_secret = "hdr-secret-999"
+
+    def boundary_fail(req: urllib.request.Request, timeout: float) -> _FakeHTTPResponse:
+        body = (
+            "x" * 490
+            + secret
+            + f" enc={encoded} plus={plus_encoded} hdr={header_secret}"
+            + " url=https://alice:pw99@example.com/api"
+        )
+        raise urllib.error.HTTPError(
+            req.full_url,
+            400,
+            "Bad Request",
+            hdrs={},  # type: ignore[arg-type]
+            fp=io.BytesIO(body.encode("utf-8")),
+        )
+
+    client = OpenAICompatibleClient(
+        "m",
+        "https://alice:pw99@example.com/v1",
+        api_key=secret,
+        extra_headers={"X-Api-Key": header_secret},
+        opener=boundary_fail,
+    )
+    with pytest.raises(LLMError) as exc_info:
+        client.generate([Message("user", "hi")], [])
+    msg = str(exc_info.value)
+    assert exc_info.value.__cause__ is None
+    for leak in (secret, encoded, plus_encoded, header_secret, "pw99", "sk/test"):
+        assert leak not in msg
+    assert "[REDACTED]" in msg
+
+    rep = repr(client)
+    assert secret not in rep
+    assert "pw99" not in rep
+    assert "[REDACTED]" in rep
+
+    gem = GeminiClient(api_key=secret)
+    assert secret not in repr(gem)
+    assert "[REDACTED]" in repr(gem)
+
+
+def test_gemini_thought_skip_signature_echo_empty_turn_and_null_args() -> None:
+    captured_payloads: list[dict[str, Any]] = []
+
+    def fake_opener(req: urllib.request.Request, timeout: float) -> _FakeHTTPResponse:
+        captured_payloads.append(json.loads((req.data or b"").decode("utf-8")))
+        return _FakeHTTPResponse(
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {"text": "secret reasoning", "thought": True},
+                                {"text": "Visible answer"},
+                                {
+                                    "functionCall": {
+                                        "name": "list_files",
+                                        "args": None,
+                                        "id": None,
+                                    },
+                                    "thoughtSignature": "sig-abc-123",
+                                },
+                            ]
+                        }
+                    }
+                ]
+            }
+        )
+
+    client = GeminiClient(api_key="g-key", opener=fake_opener)
+    first = client.generate(
+        [Message("user", "go"), Message("assistant", "")],
+        [],
+    )
+    assert first.text == "Visible answer"
+    assert first.tool_calls == (
+        ToolCall("list_files", {}, call_id="", thought_signature="sig-abc-123"),
+    )
+    # Empty assistant turn preserved to maintain role alternation
+    assert captured_payloads[0]["contents"][1] == {"role": "model", "parts": [{"text": "(empty)"}]}
+
+    client.generate(
+        [
+            Message("user", "go"),
+            Message("assistant", "", tool_calls=first.tool_calls),
+            Message("tool", "ok", tool_name="list_files"),
+        ],
+        [],
+    )
+    assert captured_payloads[1]["contents"][1]["parts"][0] == {
+        "functionCall": {"name": "list_files", "args": {}},
+        "thoughtSignature": "sig-abc-123",
+    }
+
+    # Also verify OpenAI-compatible JSON null arguments and id
+    oa = OpenAICompatibleClient(
+        "m",
+        "http://example.invalid/v1",
+        opener=lambda req, timeout: _FakeHTTPResponse(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "tool_calls": [
+                                {"id": None, "function": {"name": "list_files", "arguments": None}}
+                            ]
+                        }
+                    }
+                ]
+            }
+        ),
+    )
+    oa_resp = oa.generate([Message("user", "hi")], [])
+    assert oa_resp.tool_calls == (ToolCall("list_files", {}, call_id=""),)
+
+
+def test_retry_429_with_retry_after_and_backoff() -> None:
+    attempts = 0
+    sleeps: list[float] = []
+
+    def flaky_opener(req: urllib.request.Request, timeout: float) -> _FakeHTTPResponse:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise urllib.error.HTTPError(
+                req.full_url,
+                429,
+                "Too Many Requests",
+                hdrs={"Retry-After": "3"},  # type: ignore[arg-type]
+                fp=io.BytesIO(b"rate limited"),
+            )
+        if attempts == 2:
+            raise urllib.error.HTTPError(
+                req.full_url,
+                503,
+                "Unavailable",
+                hdrs={},  # type: ignore[arg-type]
+                fp=io.BytesIO(b"try again"),
+            )
+        return _FakeHTTPResponse(
+            {"candidates": [{"content": {"parts": [{"text": "ok"}]}}]}
+        )
+
+    client = GeminiClient(api_key="g-key", opener=flaky_opener, max_retries=3, sleep=sleeps.append)
+    resp = client.generate([Message("user", "hi")], [])
+    assert resp.text == "ok"
+    assert attempts == 3
+    assert sleeps == [3.0, 2.0]
+
+
+@pytest.mark.parametrize(
+    ("raw_url", "expected"),
+    [
+        ("http://localhost:11434", "http://localhost:11434/v1/chat/completions"),
+        ("http://localhost:11434/", "http://localhost:11434/v1/chat/completions"),
+        ("http://localhost:11434/v1", "http://localhost:11434/v1/chat/completions"),
+        ("http://localhost:11434/v1/", "http://localhost:11434/v1/chat/completions"),
+        ("https://openrouter.ai/api/v1", "https://openrouter.ai/api/v1/chat/completions"),
+        (
+            "http://127.0.0.1:8080/chat/completions/",
+            "http://127.0.0.1:8080/chat/completions",
+        ),
+    ],
+)
+def test_openai_base_url_normalization(raw_url: str, expected: str) -> None:
+    client = OpenAICompatibleClient("m", raw_url)
+    assert client.base_url == expected

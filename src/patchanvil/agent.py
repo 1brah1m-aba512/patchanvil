@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import math
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -17,17 +18,19 @@ from patchanvil.trace import RunTrace, TraceStep
 
 _SYSTEM_PROMPT = (
     "You are patchanvil, a focused bug-fixing agent. Diagnose and fix failing pytest tests "
-    "with minimal edits to source code. Never modify test files (tests/**, test_*.py, "
-    "*_test.py, conftest.py). Inspect files before editing. After every edit_file call, pytest "
-    "runs automatically and its output is returned to you."
+    "with minimal edits to source code. Never modify test files (tests/**, test/**, testing/**, "
+    "test_*.py, *_test.py, *_tests.py, test.py, tests.py, conftest.py) or config/credential files. "
+    "Inspect files before editing. After every edit_file call, pytest runs automatically and its "
+    "output is returned to you."
 )
 _NUDGE = "Tests are still failing. Call a tool to inspect or edit code."
-_NON_FATAL = (
-    ValueError, FileNotFoundError, IsADirectoryError, NotADirectoryError, TypeError, re.error,
-)
+_NON_FATAL = (ValueError, OSError, TypeError, re.error)
+_MAX_LIST_ENTRIES = 200
+_MAX_SEARCH_MATCHES = 50
+_MAX_READ_LINES = 200
 
 
-def _decl(name: str, desc: str, props: dict[str, str], req: list[str] = ()) -> dict[str, Any]:
+def _decl(name: str, desc: str, props: dict[str, str], req: Sequence[str] = ()) -> dict[str, Any]:
     params: dict[str, Any] = {
         "type": "object",
         "properties": {k: {"type": v} for k, v in props.items()},
@@ -64,6 +67,33 @@ class AgentConfig:
     keep_changes: bool = True
     python_executable: str | None = None
 
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.max_steps, bool)
+            or not isinstance(self.max_steps, int)
+            or self.max_steps < 1
+        ):
+            raise ValueError("max_steps must be an integer >= 1")
+        if (
+            isinstance(self.max_tokens, bool)
+            or not isinstance(self.max_tokens, int)
+            or self.max_tokens < 1
+        ):
+            raise ValueError("max_tokens must be an integer >= 1")
+        if (
+            isinstance(self.timeout_seconds, bool)
+            or not isinstance(self.timeout_seconds, (int, float))
+            or not math.isfinite(self.timeout_seconds)
+            or self.timeout_seconds <= 0
+        ):
+            raise ValueError("timeout_seconds must be a finite positive number")
+        if (
+            isinstance(self.max_output_chars, bool)
+            or not isinstance(self.max_output_chars, int)
+            or self.max_output_chars < 0
+        ):
+            raise ValueError("max_output_chars must be a non-negative integer")
+
 
 @dataclass(frozen=True)
 class AgentResult:
@@ -80,23 +110,46 @@ def _fmt_test(result: TestResult) -> str:
     return f"{head}\n{result.combined_output}" if result.combined_output else head
 
 
+def _clamp_int(args: dict[str, Any], key: str, max_val: int) -> None:
+    if key not in args:
+        return
+    val = args[key]
+    if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+        raise ValueError(f"{key} must be a positive integer")
+    args[key] = min(val, max_val)
+
+
+def _validate_opt_int(args: dict[str, Any], key: str) -> None:
+    if key not in args or args[key] is None:
+        return
+    val = args[key]
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"{key} must be an integer")
+
+
 def _dispatch(box: Toolbox, call: ToolCall) -> tuple[str, str]:
     if not isinstance(call.arguments, dict):
         raise TypeError("Tool arguments must be a JSON object")
+    args = dict(call.arguments)
     if call.name == "list_files":
-        files = box.list_files(**call.arguments)
+        _clamp_int(args, "max_entries", _MAX_LIST_ENTRIES)
+        files = box.list_files(**args)
         return f"Listed {len(files)} file(s)", "\n".join(files) or "(no files)"
     if call.name == "search_code":
-        hits = box.search_code(**call.arguments)
+        _clamp_int(args, "max_matches", _MAX_SEARCH_MATCHES)
+        hits = box.search_code(**args)
         body = "\n".join(f"{h.path}:{h.line_number}: {h.line}" for h in hits)
         return f"Found {len(hits)} match(es)", body or "(no matches)"
     if call.name == "read_file":
-        res = box.read_file(**call.arguments)
+        _validate_opt_int(args, "start_line")
+        _validate_opt_int(args, "end_line")
+        _clamp_int(args, "max_lines", _MAX_READ_LINES)
+        res = box.read_file(**args)
         flag = ", truncated" if res.truncated else ""
         head = f"{res.path} (lines {res.start_line}-{res.end_line}/{res.total_lines}{flag})"
         return f"Read {head}", f"{head}\n{res.content}"
     if call.name == "edit_file":
-        res = box.edit_file(**call.arguments)
+        res = box.edit_file(**args)
         head = f"Edited {res.path} ({res.replacements} replacement(s))"
         return head, f"{head}\n{res.diff}"
     raise ValueError(f"Unknown tool: {call.name}")
@@ -123,11 +176,27 @@ class BugFixerAgent:
             if call.name == "run_tests":
                 if not isinstance(call.arguments, dict):
                     raise TypeError("Tool arguments must be a JSON object")
-                res = box.run_tests(**call.arguments)
+                run_args = dict(call.arguments)
+                if "timeout_seconds" in run_args and run_args["timeout_seconds"] is not None:
+                    raw_timeout = run_args["timeout_seconds"]
+                    if (
+                        isinstance(raw_timeout, bool)
+                        or not isinstance(raw_timeout, (int, float))
+                        or not math.isfinite(raw_timeout)
+                        or raw_timeout <= 0
+                    ):
+                        raise ValueError("timeout_seconds must be a finite positive number")
+                    run_args["timeout_seconds"] = min(
+                        float(raw_timeout), self.config.timeout_seconds
+                    )
+                res = box.run_tests(**run_args)
                 out = "passed" if res.passed else "failed"
                 rec("tool_call", out, f"pytest {out} (exit={res.exit_code})",
                     time.monotonic() - t0, tokens)
-                won = res.passed and call.arguments.get("test_target") == self.config.test_target
+                won = res.passed and (
+                    box.normalize_test_target(run_args.get("test_target"))
+                    == box.normalize_test_target(self.config.test_target)
+                )
                 return (
                     Message("tool", _fmt_test(res), tool_name=call.name, tool_call_id=call.call_id),
                     False,
@@ -189,56 +258,65 @@ class BugFixerAgent:
             )
             return AgentResult(passed, status, diff, applied, trace)
 
-        baseline = box.run_tests(cfg.test_target)
-        b_out = "passed" if baseline.passed else "failed"
-        steps.append(TraceStep(
-            0, "baseline_test", b_out, f"Baseline pytest {b_out} (exit={baseline.exit_code})",
-            duration_seconds=baseline.duration_seconds,
-        ))
-        if baseline.passed:
-            return finish(True, "already_passing", False, "")
+        try:
+            baseline = box.run_tests(cfg.test_target)
+            b_out = "passed" if baseline.passed else "failed"
+            steps.append(TraceStep(
+                0, "baseline_test", b_out, f"Baseline pytest {b_out} (exit={baseline.exit_code})",
+                duration_seconds=baseline.duration_seconds,
+            ))
+            if baseline.passed:
+                return finish(True, "already_passing", False, "")
 
-        files = "\n".join(box.list_files()) or "(no files)"
-        prompt = f"Repository files:\n{files}\n\nBaseline pytest failure:\n{_fmt_test(baseline)}"
-        messages = [Message("system", _SYSTEM_PROMPT), Message("user", prompt)]
-        end_status = "budget_exhausted"
-        for step in range(1, cfg.max_steps + 1):
-            if total_tokens >= cfg.max_tokens:
-                end_status = "token_budget_exhausted"
-                break
-            response = self.llm.generate(messages, TOOL_DEFINITIONS)
-            turn_tokens = response.usage.effective_total
-            total_tokens, steps_used = total_tokens + turn_tokens, step
-            messages.append(Message("assistant", response.text, tool_calls=response.tool_calls))
-            if not response.tool_calls:
-                steps.append(TraceStep(step, "assistant_message", "ok",
-                                       response.text or "(empty response)", tokens=turn_tokens))
-                messages.append(Message("user", _NUDGE))
-                continue
-            for idx, call in enumerate(response.tool_calls):
-                tool_msg, was_blocked, won = self._run_tool(
-                    box, call, step, turn_tokens if idx == 0 else 0, steps
-                )
-                blocked += int(was_blocked)
-                messages.append(tool_msg)
-                if won:
-                    patch_diff = box.get_diff()
-                    should_keep = cfg.keep_changes and (
-                        confirm_apply(patch_diff) if confirm_apply is not None else True
+            files = "\n".join(box.list_files()) or "(no files)"
+            prompt = (
+                f"Repository files:\n{files}\n\nBaseline pytest failure:\n{_fmt_test(baseline)}"
+            )
+            messages = [Message("system", _SYSTEM_PROMPT), Message("user", prompt)]
+            end_status = "budget_exhausted"
+            for step in range(1, cfg.max_steps + 1):
+                if total_tokens >= cfg.max_tokens:
+                    end_status = "token_budget_exhausted"
+                    break
+                response = self.llm.generate(messages, TOOL_DEFINITIONS)
+                turn_tokens = response.usage.effective_total
+                total_tokens, steps_used = total_tokens + turn_tokens, step
+                messages.append(Message("assistant", response.text, tool_calls=response.tool_calls))
+                if not response.tool_calls:
+                    steps.append(TraceStep(step, "assistant_message", "ok",
+                                           response.text or "(empty response)", tokens=turn_tokens))
+                    messages.append(Message("user", _NUDGE))
+                    continue
+                for idx, call in enumerate(response.tool_calls):
+                    tool_msg, was_blocked, won = self._run_tool(
+                        box, call, step, turn_tokens if idx == 0 else 0, steps
                     )
-                    if not should_keep:
-                        restored = box.rollback_all()
-                        msg = (
-                            f"Dry-run rollback restored {len(restored)} file(s)"
-                            if not cfg.keep_changes
-                            else f"User declined patch; restored {len(restored)} file(s)"
+                    blocked += int(was_blocked)
+                    messages.append(tool_msg)
+                    if won:
+                        patch_diff = box.get_diff()
+                        if not patch_diff:
+                            box.rollback_all()
+                            return finish(True, "passed", False, "")
+                        should_keep = cfg.keep_changes and (
+                            confirm_apply(patch_diff) if confirm_apply is not None else True
                         )
-                        steps.append(TraceStep(step, "rollback", "rolled_back", msg))
-                        return finish(True, "passed", False, patch_diff)
-                    return finish(True, "passed", True, patch_diff)
+                        if not should_keep:
+                            restored = box.rollback_all()
+                            msg = (
+                                f"Dry-run rollback restored {len(restored)} file(s)"
+                                if not cfg.keep_changes
+                                else f"User declined patch; restored {len(restored)} file(s)"
+                            )
+                            steps.append(TraceStep(step, "rollback", "rolled_back", msg))
+                            return finish(True, "passed", False, patch_diff)
+                        return finish(True, "passed", True, patch_diff)
 
-        candidate_diff = box.get_diff()
-        if restored := box.rollback_all():
-            msg = f"Restored {len(restored)} file(s) to baseline"
-            steps.append(TraceStep(steps_used, "rollback", "rolled_back", msg))
-        return finish(False, end_status, False, candidate_diff)
+            candidate_diff = box.get_diff()
+            if restored := box.rollback_all():
+                msg = f"Restored {len(restored)} file(s) to baseline"
+                steps.append(TraceStep(steps_used, "rollback", "rolled_back", msg))
+            return finish(False, end_status, False, candidate_diff)
+        except BaseException:
+            box.rollback_all()
+            raise

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
+import math
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -34,7 +36,7 @@ def _is_int(value: Any) -> bool:
 
 
 def _is_num(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
 def _load_trace(path: Path) -> tuple[RunTrace, str]:
@@ -122,9 +124,15 @@ def _cmd_fix(args: argparse.Namespace) -> int:
     if not repo_root.is_dir():
         print(f"Error: repository directory not found: {args.repo_path}", file=sys.stderr)
         return 2
-    if args.max_steps < 1 or args.max_tokens < 1 or args.timeout <= 0:
+    if (
+        args.max_steps < 1
+        or args.max_tokens < 1
+        or not math.isfinite(args.timeout)
+        or args.timeout <= 0
+    ):
         print(
-            "Error: --max-steps and --max-tokens must be >= 1 and --timeout must be > 0.",
+            "Error: --max-steps and --max-tokens must be >= 1 and --timeout must be a finite "
+            "number > 0.",
             file=sys.stderr,
         )
         return 2
@@ -165,7 +173,11 @@ def _cmd_fix(args: argparse.Namespace) -> int:
         trace_dir = (
             args.trace_dir if args.trace_dir is not None else repo_root / ".patchanvil" / "traces"
         )
-        trace_paths = result.trace.write(trace_dir)
+        try:
+            trace_paths = result.trace.write(trace_dir)
+        except OSError as exc:
+            print(f"Error: failed to write trace: {exc}", file=sys.stderr)
+            return 2
 
     print(
         f"Status: {result.status} ({'passed' if result.passed else 'failed'}) | "
@@ -186,18 +198,26 @@ def _cmd_fix(args: argparse.Namespace) -> int:
 
 
 def _load_eval_benchmark() -> Any:
-    try:
-        from evals import benchmark
-
-        return benchmark
-    except ImportError:
-        repo_root = Path(__file__).resolve().parents[2]
-        if (repo_root / "evals" / "benchmark.py").is_file():
-            sys.path.insert(0, str(repo_root))
-            from evals import benchmark
-
-            return benchmark
-        raise
+    candidates = (
+        Path(__file__).resolve().parents[2] / "evals" / "benchmark.py",
+        Path(__file__).resolve().parent / "_evals" / "benchmark.py",
+    )
+    for path in candidates:
+        if not path.is_file():
+            continue
+        mod_name = "patchanvil._eval_benchmark"
+        spec = importlib.util.spec_from_file_location(mod_name, path)
+        if spec is None or spec.loader is None:
+            continue
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = module
+        try:
+            spec.loader.exec_module(module)
+        except Exception:
+            sys.modules.pop(mod_name, None)
+            raise
+        return module
+    raise ImportError("Unable to locate evals/benchmark.py or packaged _evals/benchmark.py")
 
 
 def _cmd_eval(eval_argv: Sequence[str]) -> int:
@@ -273,8 +293,13 @@ def _build_parser() -> argparse.ArgumentParser:
     fix.add_argument("--max-tokens", type=int, default=32_000)
     fix.add_argument("--timeout", type=float, default=15.0)
     fix.add_argument("--python", default=None, help="Python executable for target pytest runs.")
-    fix.add_argument("--dry-run", action="store_true", help="Verify fix, show diff, roll back.")
-    fix.add_argument("-y", "--yes", action="store_true", help="Keep verified patch without prompt.")
+    mode_group = fix.add_mutually_exclusive_group()
+    mode_group.add_argument(
+        "--dry-run", action="store_true", help="Verify fix, show diff, roll back."
+    )
+    mode_group.add_argument(
+        "-y", "--yes", action="store_true", help="Keep verified patch without prompt."
+    )
     fix.add_argument("--trace-dir", type=Path, default=None, help="Trace output directory.")
     fix.add_argument("--no-trace", action="store_true", help="Disable writing JSON/MD traces.")
     fix.set_defaults(handler=_cmd_fix)
