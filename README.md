@@ -122,31 +122,28 @@ Verified 15-task live benchmark results across two free-tier providers (`gemini-
 
 | Model (Provider) | Mode | Pass Rate | Avg Steps | Avg Tokens | Blocked Invalid/Cheat Edits |
 | --- | --- | --- | --- | --- | --- |
-| `gemini-3.5-flash-lite` (Gemini API) | Single-Shot LLM | 9/15 (60.0%) | 1.0 | 1,100.5 | 0 |
-| `gemini-3.5-flash-lite` (Gemini API) | **Agent Loop** | **12/15 (80.0%)** | 4.3 | 8,405.9 | 0 |
+| `gemini-3.5-flash-lite` (Gemini API) | Single-Shot LLM | 8/15 (53.3%) | 1.0 | 1,079.0 | 0 |
+| `gemini-3.5-flash-lite` (Gemini API) | **Agent Loop** | **15/15 (100.0%)** | 4.3 | 7,460.8 | 0 |
 | `nvidia/nemotron-3-ultra-550b-a55b:free` (OpenRouter) | Single-Shot LLM | 9/15 (60.0%) | 1.0 | 2,164.6 | 1 |
 | `nvidia/nemotron-3-ultra-550b-a55b:free` (OpenRouter) | **Agent Loop** | **15/15 (100.0%)** | **2.3** | **5,019.4** | 0 |
 
 | Model | Tier | Single-Shot LLM | Agent Loop |
 | --- | --- | --- | --- |
-| `gemini-3.5-flash-lite` | Easy | 5/5 (100.0%) | 4/5 (80.0%)* |
-| `gemini-3.5-flash-lite` | Medium | 3/5 (60.0%) | 4/5 (80.0%) |
-| `gemini-3.5-flash-lite` | Hard | 1/5 (20.0%) | **4/5 (80.0%)** |
+| `gemini-3.5-flash-lite` | Easy | 5/5 (100.0%) | 5/5 (100.0%) |
+| `gemini-3.5-flash-lite` | Medium | 2/5 (40.0%) | 5/5 (100.0%) |
+| `gemini-3.5-flash-lite` | Hard | 1/5 (20.0%) | **5/5 (100.0%)** |
 | `nvidia/nemotron-3-ultra-550b-a55b:free` | Easy | 5/5 (100.0%) | 5/5 (100.0%) |
 | `nvidia/nemotron-3-ultra-550b-a55b:free` | Medium | 3/5 (60.0%) | 5/5 (100.0%) |
 | `nvidia/nemotron-3-ultra-550b-a55b:free` | Hard | 1/5 (20.0%) | **5/5 (100.0%)** |
 
-\* `easy_02_empty_stats` hit one transient 30s read timeout on `gemini-3.5-flash-lite` prior to the default client timeout bump to 60s.
-
 Key takeaways:
-- **Scaffolding lift on Hard tasks:** The agent loop raised Hard-tier pass rate from **20% → 80%** on `gemini-3.5-flash-lite` and **20% → 100%** on `nvidia/nemotron-3-ultra-550b-a55b:free`.
-- **Faster convergence with stronger reasoning:** `nvidia/nemotron-3-ultra-550b-a55b:free` reached 15/15 in **2.3 avg steps / 5,019.4 avg tokens**, nearly half the steps and ~40% fewer tokens than `gemini-3.5-flash-lite` (4.3 steps / 8,405.9 tokens).
+- **Scaffolding lift on Hard tasks:** Both models reach **15/15 (100%)** in the agent loop, lifting Hard-tier pass rate from **1/5 (20%) → 5/5 (100%)** on both `gemini-3.5-flash-lite` and `nvidia/nemotron-3-ultra-550b-a55b:free` (overall: **53.3% → 100%** and **60.0% → 100%**, respectively).
+- **Test-time compute vs. model scale:** The 550B `nvidia/nemotron-3-ultra-550b-a55b:free` reached 15/15 in **2.3 avg steps / 5,019.4 avg tokens**, whereas the smaller `gemini-3.5-flash-lite` used more test-time loop iterations (**4.3 avg steps / 7,460.8 avg tokens**) to reach the same 15/15 score.
 - **Live guardrail enforcement:** Safety checks blocked 1 invalid/cheat edit attempt during the single-shot OpenRouter run on `medium_03_ttl_cache`.
 
 ### Methodology & Raw Reports
 
-- `gemini-3.5-flash-lite` averages (`4.3` steps / `8,405.9` tokens) include the `0`-step / `0`-token `easy_02_empty_stats` timeout (`4.6` steps / `9,006.3` tokens across the 14 completed runs).
-- `gemini-3.5-flash-lite` ran with a 30s client timeout before the default was raised to 60s (`nvidia/nemotron-3-ultra-550b-a55b:free` ran with 60s).
+- Both models ran across all 15 tasks with the default **60s** client timeout with zero timeouts or API errors.
 - Full per-task Markdown reports: [evals/results/nemotron-3-ultra-free.md](evals/results/nemotron-3-ultra-free.md) and [evals/results/gemini-3.5-flash-lite.md](evals/results/gemini-3.5-flash-lite.md).
 
 <details>
