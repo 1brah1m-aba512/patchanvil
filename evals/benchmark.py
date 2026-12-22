@@ -443,20 +443,30 @@ def run_benchmark(
         keep_changes=False,
         python_executable=python_executable,
     )
+    total = len(tasks)
     for idx, task in enumerate(tasks):
         ss_llm = effective_factory()
         if idx == 0:
             model_name = ss_llm.model_name
-        outcomes.append(
-            run_single_shot(
-                task.path,
-                ss_llm,
-                timeout_seconds=timeout_seconds,
-                max_output_chars=max_output_chars,
-                python_executable=python_executable,
-            )
+        ss_outcome = run_single_shot(
+            task.path,
+            ss_llm,
+            timeout_seconds=timeout_seconds,
+            max_output_chars=max_output_chars,
+            python_executable=python_executable,
         )
-        outcomes.append(run_agent_eval(task.path, effective_factory, config=agent_cfg))
+        outcomes.append(ss_outcome)
+        ag_outcome = run_agent_eval(task.path, effective_factory, config=agent_cfg)
+        outcomes.append(ag_outcome)
+        ss_label = "PASS" if ss_outcome.passed else "FAIL"
+        ag_label = "PASS" if ag_outcome.passed else "FAIL"
+        print(
+            f"[{idx + 1}/{total}] {task.id}: "
+            f"SS={ss_label} ({ss_outcome.tokens} tok) | "
+            f"Agent={ag_label} ({ag_outcome.steps} steps, {ag_outcome.tokens} tok)",
+            file=sys.stderr,
+            flush=True,
+        )
     return BenchmarkReport(model=model_name, outcomes=outcomes)
 
 
@@ -672,7 +682,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.provider,
                 model=args.model,
                 base_url=args.base_url,
-                timeout_seconds=max(args.timeout, 30.0),
+                timeout_seconds=max(args.timeout, 60.0),
             )
 
             def llm_factory() -> LLMClient:
@@ -680,7 +690,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     args.provider,
                     model=args.model,
                     base_url=args.base_url,
-                    timeout_seconds=max(args.timeout, 30.0),
+                    timeout_seconds=max(args.timeout, 60.0),
                 )
 
         report = run_benchmark(

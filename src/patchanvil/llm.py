@@ -440,9 +440,9 @@ class GeminiClient:
     def __init__(
         self,
         api_key: str | None = None,
-        model_name: str = "gemini-2.5-flash",
+        model_name: str = "gemini-3.5-flash-lite",
         *,
-        timeout_seconds: float = 30.0,
+        timeout_seconds: float = 60.0,
         temperature: float = 0.0,
         opener: Callable[..., Any] | None = None,
         max_retries: int = 3,
@@ -494,7 +494,7 @@ class OpenAICompatibleClient:
         base_url: str,
         *,
         api_key: str | None = None,
-        timeout_seconds: float = 30.0,
+        timeout_seconds: float = 60.0,
         temperature: float = 0.0,
         extra_headers: dict[str, str] | None = None,
         opener: Callable[..., Any] | None = None,
@@ -545,14 +545,14 @@ def create_llm_client(
     model: str | None = None,
     api_key: str | None = None,
     base_url: str | None = None,
-    timeout_seconds: float = 30.0,
+    timeout_seconds: float = 60.0,
 ) -> LLMClient:
     """Construct an LLMClient for gemini, openrouter, or ollama."""
     key = provider.strip().lower()
     if key == "gemini":
         return GeminiClient(
             api_key=api_key,
-            model_name=model or "gemini-2.5-flash",
+            model_name=model or "gemini-3.5-flash-lite",
             timeout_seconds=timeout_seconds,
         )
     if key == "openrouter":

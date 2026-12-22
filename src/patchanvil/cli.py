@@ -151,7 +151,7 @@ def _cmd_fix(args: argparse.Namespace) -> int:
             args.provider,
             model=args.model,
             base_url=args.base_url,
-            timeout_seconds=max(args.timeout, 30.0),
+            timeout_seconds=max(args.timeout, 60.0),
         )
         cfg = AgentConfig(
             max_steps=args.max_steps,

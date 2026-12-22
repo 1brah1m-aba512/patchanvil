@@ -366,7 +366,7 @@ def test_create_llm_client_providers(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GEMINI_API_KEY", "g-key")
     gemini = create_llm_client("gemini")
     assert isinstance(gemini, GeminiClient)
-    assert gemini.model_name == "gemini-2.5-flash"
+    assert gemini.model_name == "gemini-3.5-flash-lite"
 
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     with pytest.raises(LLMError, match="OPENROUTER_API_KEY"):
