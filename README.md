@@ -182,6 +182,20 @@ uv run patchanvil eval --provider gemini --model gemini-3.5-flash-lite --delay 4
 uv run patchanvil eval --provider openrouter --model "nvidia/nemotron-3-ultra-550b-a55b:free" --delay 4
 ```
 
+## Real-World Open-Source Validation (SWE-bench Style)
+
+To test generalization beyond the 15 synthetic tasks, we replayed real historical upstream bug commits in isolated `/tmp` checkouts by checking out `<SHA>~1` with only the upstream regression test applied.
+Each run used `--dry-run` against an isolated external virtualenv passed via `--python`, keeping target repository environments clean.
+
+| Repository & Commit | Baseline | Model | Result | Steps / Tokens | Notes |
+| --- | --- | --- | --- | --- | --- |
+| `pallets/click` (`f67c2bb` — *Fix short help abbreviation*) | 6 failed / 30 passed | `nvidia/nemotron-3-ultra-550b-a55b:free` | **PASS** | 5 / 22,928 | Solved in 38s; passed 36 targeted + 2,091 full-suite tests with 0 regressions. |
+| `pallets/click` (`f67c2bb` — *Fix short help abbreviation*) | 6 failed / 30 passed | `gemini-3.5-flash-lite` | `budget_exhausted` | 8/8 / 43,919 | Hit step limit, illustrating model-capability boundaries on larger codebases. |
+| `pypa/packaging` (`31b2d01`, PR #1492 — *Collect includes from malformed groups*) | 2 failed / 43 passed | `nvidia/nemotron-3-ultra-550b-a55b:free` | **PASS** | 4 / 18,018 | 1-line fix semantically identical to the upstream maintainer's PR. |
+| `pypa/packaging` (`31b2d01`, PR #1492 — *Collect includes from malformed groups*) | 2 failed / 43 passed | `gemini-3.5-flash-lite` | `budget_exhausted` | 8/8 / 56,539 | Hit step limit, illustrating model-capability boundaries on larger codebases. |
+
+The same zero-dependency loop generalizes beyond synthetic evals to real multi-thousand-test Python codebases while exposing real model-capability differences that smaller synthetic benchmarks saturate.
+
 ## Design Tradeoffs & Limitations
 
 - **Stdlib-only runtime:** Keeping `dependencies = []` trades away framework conveniences (built-in telemetry backends, provider SDK retries, and streaming UIs) in exchange for a small, auditable core with zero supply-chain bloat.
