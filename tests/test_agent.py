@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from patchanvil.agent import AgentConfig, BugFixerAgent
+from patchanvil.agent import AgentConfig, BugFixerAgent, compute_auto_token_budget
 from patchanvil.llm import LLMError, LLMResponse, MockLLMClient, TokenUsage, ToolCall
 
 
@@ -289,6 +289,7 @@ def test_agent_ignores_narrowed_run_tests_and_handles_nudge_and_unknown_tool(
         {"max_steps": 0},
         {"max_steps": True},
         {"max_tokens": 0},
+        {"max_tokens": True},
         {"timeout_seconds": float("nan")},
         {"timeout_seconds": float("inf")},
         {"timeout_seconds": -1.0},
@@ -406,3 +407,48 @@ def test_agent_empty_diff_victory_guard(tmp_path: Path) -> None:
     assert res.applied is False
     assert res.patch_diff == ""
     assert confirm_called is False
+
+
+def test_compute_auto_token_budget_scaling_and_clamps() -> None:
+    assert compute_auto_token_budget(500, 500, 4) == 32_000
+    assert compute_auto_token_budget(12_000, 1_200, 8) == 60_000
+    assert compute_auto_token_budget(100_000, 2_000, 12) == 128_000
+
+
+def test_agent_config_auto_max_tokens_and_run_sizing(tmp_path: Path) -> None:
+    assert AgentConfig().max_tokens is None
+    assert AgentConfig(max_tokens=None).max_tokens is None
+
+    repo, calc, _ = _make_repo(tmp_path)
+    # Create enough files that prompt_chars scales auto budget above 32_000.
+    filler_dir = repo / "src" / "pkg"
+    filler_dir.mkdir()
+    for i in range(400):
+        (filler_dir / f"module_with_descriptive_name_{i:03d}.py").write_text("", encoding="utf-8")
+
+    llm = MockLLMClient(
+        [
+            LLMResponse(
+                tool_calls=(ToolCall("list_files", {}),),
+                usage=TokenUsage(total_tokens=35_000),
+            ),
+            LLMResponse(
+                tool_calls=(
+                    ToolCall(
+                        "edit_file",
+                        {
+                            "path": "src/calc.py",
+                            "old_text": "return a - b",
+                            "new_text": "return a + b",
+                        },
+                    ),
+                ),
+                usage=TokenUsage(total_tokens=1_000),
+            ),
+        ]
+    )
+    result = BugFixerAgent(repo, llm, AgentConfig(max_steps=8, max_tokens=None)).run()
+    assert result.passed is True
+    assert result.trace.steps_used == 2
+    assert result.trace.total_tokens == 36_000
+    assert "return a + b" in calc.read_text(encoding="utf-8")

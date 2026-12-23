@@ -264,3 +264,33 @@ def test_cli_hardening_checks(
     mod = cli._load_eval_benchmark()
     assert hasattr(mod, "main")
     assert sys.path == sys_path_before
+
+
+def test_cli_fix_max_tokens_parsing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _make_failing_repo(tmp_path)
+    seen_configs: list[AgentConfig] = []
+    real_agent = cli.BugFixerAgent
+
+    def spy_agent(repo_root: Path, llm: object, cfg: AgentConfig | None = None) -> BugFixerAgent:
+        assert cfg is not None
+        seen_configs.append(cfg)
+        return real_agent(repo_root, llm, cfg)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cli, "create_llm_client", lambda *a, **kw: _fix_llm())
+    monkeypatch.setattr(cli, "BugFixerAgent", spy_agent)
+
+    assert cli.main(["fix", str(repo), "--yes", "--no-trace", "--max-tokens", "auto"]) == 0
+    assert seen_configs[-1].max_tokens is None
+
+    repo2 = _make_failing_repo(tmp_path / "r2")
+    assert cli.main(["fix", str(repo2), "--yes", "--no-trace", "--max-tokens", "50000"]) == 0
+    assert seen_configs[-1].max_tokens == 50_000
+    capsys.readouterr()
+
+    for bad_tokens in ("0", "-10", "nope"):
+        assert (
+            cli.main(["fix", str(repo2), "--no-trace", "--max-tokens", bad_tokens]) == 2
+        )
+        assert "max_tokens" in capsys.readouterr().err

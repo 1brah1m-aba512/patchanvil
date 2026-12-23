@@ -1,6 +1,12 @@
 """Test-driven bug-fixing CLI agent in pure Python."""
 
-from patchanvil.agent import TOOL_DEFINITIONS, AgentConfig, AgentResult, BugFixerAgent
+from patchanvil.agent import (
+    TOOL_DEFINITIONS,
+    AgentConfig,
+    AgentResult,
+    BugFixerAgent,
+    compute_auto_token_budget,
+)
 from patchanvil.llm import (
     GeminiClient,
     LLMClient,
@@ -61,6 +67,7 @@ __all__ = [
     "TraceStep",
     "WorkspaceSnapshots",
     "__version__",
+    "compute_auto_token_budget",
     "create_llm_client",
     "is_protected_test_path",
     "is_sensitive_path",

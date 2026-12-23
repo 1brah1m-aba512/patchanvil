@@ -39,6 +39,19 @@ def _is_num(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
+def _parse_max_tokens(raw: str) -> int | None:
+    text = raw.strip().lower()
+    if text == "auto":
+        return None
+    try:
+        value = int(text)
+    except ValueError as exc:
+        raise ValueError("max_tokens must be 'auto' or an integer >= 1") from exc
+    if value < 1:
+        raise ValueError("max_tokens must be 'auto' or an integer >= 1")
+    return value
+
+
 def _load_trace(path: Path) -> tuple[RunTrace, str]:
     raw_text = path.read_text(encoding="utf-8")
     data = json.loads(raw_text)
@@ -124,15 +137,14 @@ def _cmd_fix(args: argparse.Namespace) -> int:
     if not repo_root.is_dir():
         print(f"Error: repository directory not found: {args.repo_path}", file=sys.stderr)
         return 2
-    if (
-        args.max_steps < 1
-        or args.max_tokens < 1
-        or not math.isfinite(args.timeout)
-        or args.timeout <= 0
-    ):
+    try:
+        max_tokens = _parse_max_tokens(args.max_tokens)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    if args.max_steps < 1 or not math.isfinite(args.timeout) or args.timeout <= 0:
         print(
-            "Error: --max-steps and --max-tokens must be >= 1 and --timeout must be a finite "
-            "number > 0.",
+            "Error: --max-steps must be >= 1 and --timeout must be a finite number > 0.",
             file=sys.stderr,
         )
         return 2
@@ -155,7 +167,7 @@ def _cmd_fix(args: argparse.Namespace) -> int:
         )
         cfg = AgentConfig(
             max_steps=args.max_steps,
-            max_tokens=args.max_tokens,
+            max_tokens=max_tokens,
             timeout_seconds=args.timeout,
             test_target=args.test_target,
             keep_changes=keep_changes,
@@ -290,7 +302,11 @@ def _build_parser() -> argparse.ArgumentParser:
     fix.add_argument("--base-url", default=None, help="Endpoint override for openrouter/ollama.")
     fix.add_argument("--test-target", default=None, help="Optional pytest path or nodeid.")
     fix.add_argument("--max-steps", type=int, default=8)
-    fix.add_argument("--max-tokens", type=int, default=32_000)
+    fix.add_argument(
+        "--max-tokens",
+        default="auto",
+        help="Token budget ('auto' or positive integer).",
+    )
     fix.add_argument("--timeout", type=float, default=15.0)
     fix.add_argument("--python", default=None, help="Python executable for target pytest runs.")
     mode_group = fix.add_mutually_exclusive_group()

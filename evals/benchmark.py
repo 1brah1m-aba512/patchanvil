@@ -410,7 +410,7 @@ def run_benchmark(
     llm_factory: Callable[[], LLMClient],
     *,
     max_steps: int = 8,
-    max_tokens: int = 32_000,
+    max_tokens: int | None = None,
     timeout_seconds: float = 15.0,
     max_output_chars: int = 8_000,
     delay_seconds: float = 0.0,
@@ -604,6 +604,19 @@ def _build_mock_llm_factory(model_name: str) -> Callable[[], LLMClient]:
     return factory
 
 
+def _parse_max_tokens(raw: str) -> int | None:
+    text = raw.strip().lower()
+    if text == "auto":
+        return None
+    try:
+        value = int(text)
+    except ValueError as exc:
+        raise ValueError("max_tokens must be 'auto' or an integer >= 1") from exc
+    if value < 1:
+        raise ValueError("max_tokens must be 'auto' or an integer >= 1")
+    return value
+
+
 def _split_filter_args(values: Sequence[str] | None) -> list[str] | None:
     if not values:
         return None
@@ -633,7 +646,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--tasks-dir", type=Path, default=_DEFAULT_TASKS_DIR)
     parser.add_argument("--max-steps", type=int, default=8)
-    parser.add_argument("--max-tokens", type=int, default=32_000)
+    parser.add_argument(
+        "--max-tokens",
+        default="auto",
+        help="Token budget ('auto' or positive integer).",
+    )
     parser.add_argument("--timeout", type=float, default=15.0)
     parser.add_argument("--python", default=None, help="Python executable for target pytest runs.")
     parser.add_argument(
@@ -649,16 +666,20 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    try:
+        max_tokens = _parse_max_tokens(args.max_tokens)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
     if (
         args.max_steps < 1
-        or args.max_tokens < 1
         or not math.isfinite(args.timeout)
         or args.timeout <= 0
         or not math.isfinite(args.delay)
         or args.delay < 0
     ):
         print(
-            "Error: --max-steps and --max-tokens must be >= 1, --timeout must be a finite "
+            "Error: --max-steps must be >= 1, --timeout must be a finite "
             "number > 0, and --delay must be a finite number >= 0.",
             file=sys.stderr,
         )
@@ -697,7 +718,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             tasks,
             llm_factory,
             max_steps=args.max_steps,
-            max_tokens=args.max_tokens,
+            max_tokens=max_tokens,
             timeout_seconds=args.timeout,
             delay_seconds=args.delay,
             python_executable=args.python,

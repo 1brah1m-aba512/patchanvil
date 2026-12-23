@@ -3,7 +3,7 @@
 [![CI](https://github.com/1brah1m-aba512/patchanvil/actions/workflows/ci.yml/badge.svg)](https://github.com/1brah1m-aba512/patchanvil/actions/workflows/ci.yml)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-111827?style=flat-square&logo=python&logoColor=3776AB)
 ![Zero Dependencies](https://img.shields.io/badge/Runtime%20Deps-Zero-065F46?style=flat-square)
-![Tests](https://img.shields.io/badge/Tests-137%20Passing-111827?style=flat-square&logo=pytest&logoColor=0A9EDC)
+![Tests](https://img.shields.io/badge/Tests-141%20Passing-111827?style=flat-square&logo=pytest&logoColor=0A9EDC)
 [![License: MIT](https://img.shields.io/badge/License-MIT-111827?style=flat-square)](LICENSE)
 
 A compact, pure-Python test-driven bug-fixing CLI agent built on the Python 3.11+ standard library (`dependencies = []`) — no LangChain, CrewAI, or heavyweight frameworks.
@@ -34,7 +34,7 @@ flowchart LR
 | **`pytest` Flag-Injection Defense** | Test targets are validated as repo-relative, prefixed with `./` if starting with `-`, and passed after `--` so targets cannot inject CLI flags. |
 | **Process-Group Timeouts** | Each `pytest` run executes in its own POSIX session (`start_new_session=True`), drains pipes via bounded reader threads, kills the entire process group on timeout or interrupt, and caps combined output (40% head / 60% tail). |
 | **Two-Level Snapshot Rollback** | Original bytes are captured before the first edit. Pre-write Python `compile()` checks reject invalid syntax without mutating disk or snapshots; dry-runs, declined diffs, and exhausted/aborted runs restore the full baseline. |
-| **Step & Token Budget Caps** | `AgentConfig` enforces explicit `max_steps`, `max_tokens`, and `timeout_seconds` limits alongside bounded `read_file`, `search_code`, and `list_files` outputs. |
+| **Step & Token Budget Caps** | `AgentConfig` enforces `max_steps`, `max_tokens` (default `None` / CLI `--max-tokens auto`, repo-aware `32,000–128,000` tokens, or an explicit integer `>= 1`), and `timeout_seconds` limits alongside bounded `read_file`, `search_code`, and `list_files` outputs. |
 
 > Note: v1 runs `pytest` locally as a subprocess without OS container or seccomp isolation. Only run `patchanvil` against repositories whose code and tests you trust.
 
@@ -66,6 +66,8 @@ export OPENROUTER_API_KEY="your-key"
 uv run patchanvil fix /path/to/repo --provider openrouter --model google/gemini-2.5-flash
 uv run patchanvil fix /path/to/repo --provider ollama --model qwen2.5-coder:7b
 ```
+
+Both `fix` and `eval` default to `--max-tokens auto` (`compute_auto_token_budget()`), which scales the budget from the initial prompt, tool schemas, and `--max-steps`, clamped to `32,000–128,000` tokens. Pass a positive integer (e.g., `--max-tokens 50000`) to override.
 
 Traces are saved to `<repo>/.patchanvil/traces/` as `.json` and `.md` pairs unless `--no-trace` is passed (override location with `--trace-dir`).
 

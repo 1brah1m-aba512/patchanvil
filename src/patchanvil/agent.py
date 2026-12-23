@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import re
 import time
@@ -18,9 +19,11 @@ from patchanvil.trace import RunTrace, TraceStep
 
 _SYSTEM_PROMPT = (
     "You are patchanvil, a focused bug-fixing agent. Diagnose and fix failing pytest tests "
-    "with minimal edits to source code. Never modify test files (tests/**, test/**, testing/**, "
-    "test_*.py, *_test.py, *_tests.py, test.py, tests.py, conftest.py) or config/credential files. "
-    "Inspect files before editing. After every edit_file call, pytest runs automatically and its "
+    "with minimal edits to source code. Never modify test files (tests/**, test_*.py, "
+    "*_test.py, conftest.py) or pytest/build configs. The baseline failure is already "
+    "provided — do not re-run run_tests before making an edit, and avoid reading unrelated "
+    "docs or changelogs. Inspect only the relevant source and test code, then call "
+    "edit_file promptly. After every edit_file call, pytest runs automatically and its "
     "output is returned to you."
 )
 _NUDGE = "Tests are still failing. Call a tool to inspect or edit code."
@@ -57,10 +60,24 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
 )
 
 
+def compute_auto_token_budget(
+    prompt_chars: int,
+    schema_chars: int,
+    max_steps: int,
+    *,
+    min_tokens: int = 32_000,
+    max_tokens: int = 128_000,
+) -> int:
+    """Estimate a repo-aware token budget scaled by initial prompt, tool schemas, and steps."""
+    base = max(1, (prompt_chars + schema_chars) // 4)
+    projected = sum(base + 1_200 * step for step in range(max_steps))
+    return max(min_tokens, min(max_tokens, projected))
+
+
 @dataclass(frozen=True)
 class AgentConfig:
     max_steps: int = 8
-    max_tokens: int = 32_000
+    max_tokens: int | None = None
     timeout_seconds: float = 15.0
     max_output_chars: int = 8_000
     test_target: str | None = None
@@ -74,12 +91,12 @@ class AgentConfig:
             or self.max_steps < 1
         ):
             raise ValueError("max_steps must be an integer >= 1")
-        if (
+        if self.max_tokens is not None and (
             isinstance(self.max_tokens, bool)
             or not isinstance(self.max_tokens, int)
             or self.max_tokens < 1
         ):
-            raise ValueError("max_tokens must be an integer >= 1")
+            raise ValueError("max_tokens must be an integer >= 1 or None")
         if (
             isinstance(self.timeout_seconds, bool)
             or not isinstance(self.timeout_seconds, (int, float))
@@ -272,10 +289,18 @@ class BugFixerAgent:
             prompt = (
                 f"Repository files:\n{files}\n\nBaseline pytest failure:\n{_fmt_test(baseline)}"
             )
+            schema_chars = len(json.dumps(TOOL_DEFINITIONS))
+            token_budget = (
+                cfg.max_tokens
+                if cfg.max_tokens is not None
+                else compute_auto_token_budget(
+                    len(_SYSTEM_PROMPT) + len(prompt), schema_chars, cfg.max_steps
+                )
+            )
             messages = [Message("system", _SYSTEM_PROMPT), Message("user", prompt)]
             end_status = "budget_exhausted"
             for step in range(1, cfg.max_steps + 1):
-                if total_tokens >= cfg.max_tokens:
+                if total_tokens >= token_budget:
                     end_status = "token_budget_exhausted"
                     break
                 response = self.llm.generate(messages, TOOL_DEFINITIONS)
