@@ -1,4 +1,10 @@
-# patchanvil
+<div align="center">
+
+<img src="assets/icon.png" alt="PatchAnvil icon" width="96" height="96" />
+
+# PatchAnvil
+
+A compact, pure-Python test-driven bug-fixing CLI agent built on the Python 3.11+ standard library (`dependencies = []`) — no LangChain, CrewAI, or heavyweight frameworks.
 
 [![CI](https://github.com/1brah1m-aba512/patchanvil/actions/workflows/ci.yml/badge.svg)](https://github.com/1brah1m-aba512/patchanvil/actions/workflows/ci.yml)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-111827?style=flat-square&logo=python&logoColor=3776AB)
@@ -6,7 +12,7 @@
 ![Tests](https://img.shields.io/badge/Tests-141%20Passing-111827?style=flat-square&logo=pytest&logoColor=0A9EDC)
 [![License: MIT](https://img.shields.io/badge/License-MIT-111827?style=flat-square)](LICENSE)
 
-A compact, pure-Python test-driven bug-fixing CLI agent built on the Python 3.11+ standard library (`dependencies = []`) — no LangChain, CrewAI, or heavyweight frameworks.
+</div>
 
 `patchanvil` reproduces failing `pytest` checks, asks an LLM to inspect and edit source code through a strictly guarded toolbox, auto-verifies every edit with `pytest`, rolls back broken syntax or unapproved changes, and writes structured JSON + Markdown execution traces.
 
@@ -210,6 +216,9 @@ The same zero-dependency loop generalizes beyond synthetic evals to real multi-t
 ```text
 .github/workflows/
   ci.yml         # GitHub Actions CI (Python 3.11 & 3.12, ruff + pytest)
+assets/
+  icon.png            # 256x256 transparent rounded-square icon
+  social-preview.png  # 1280x640 GitHub social preview banner
 src/patchanvil/
   sandbox.py     # Subprocess pytest runner with process-group timeouts & output caps
   tools.py       # Guarded Toolbox (list/search/read/edit/test) & baseline snapshots
