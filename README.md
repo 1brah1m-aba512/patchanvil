@@ -114,6 +114,8 @@ uv run patchanvil eval \
 | `ollama` | `OLLAMA_BASE_URL` (optional; no key required) | `qwen2.5-coder:7b` | `http://localhost:11434/v1/chat/completions` |
 | `mock` (`eval` only) | None | `mock-demo` | Offline deterministic double |
 
+The `ollama` provider also works with any local OpenAI-compatible server — such as `llama.cpp` (`llama-server`) — via `--base-url`.
+
 API keys are passed in HTTP headers only, redirects and non-HTTP(S) schemes are blocked, and secrets (including URL-encoded variants and URL userinfo) are redacted (`[REDACTED]`) from HTTP and network error messages.
 
 ## Evaluation Suite & Benchmark
@@ -126,7 +128,7 @@ API keys are passed in HTTP headers only, redirects and non-HTTP(S) schemes are 
 
 ### Single-Shot LLM vs. Agent Loop Results
 
-Verified 15-task live benchmark results across two free-tier providers (`gemini-3.5-flash-lite` via Gemini API and `nvidia/nemotron-3-ultra-550b-a55b:free` via OpenRouter):
+Verified 15-task benchmark results across all three providers — two free-tier cloud APIs (`gemini-3.5-flash-lite` via Gemini API and `nvidia/nemotron-3-ultra-550b-a55b:free` via OpenRouter) plus a 100% offline local GPU model (`Qwen3.5-4B-Q4_K_M` via `llama.cpp`):
 
 | Model (Provider) | Mode | Pass Rate | Avg Steps | Avg Tokens | Blocked Invalid/Cheat Edits |
 | --- | --- | --- | --- | --- | --- |
@@ -134,6 +136,8 @@ Verified 15-task live benchmark results across two free-tier providers (`gemini-
 | `gemini-3.5-flash-lite` (Gemini API) | **Agent Loop** | **15/15 (100.0%)** | 4.3 | 7,460.8 | 0 |
 | `nvidia/nemotron-3-ultra-550b-a55b:free` (OpenRouter) | Single-Shot LLM | 9/15 (60.0%) | 1.0 | 2,164.6 | 1 |
 | `nvidia/nemotron-3-ultra-550b-a55b:free` (OpenRouter) | **Agent Loop** | **15/15 (100.0%)** | **2.3** | **5,019.4** | 0 |
+| `Qwen3.5-4B-Q4_K_M` (Local Offline — RTX 2050 4 GB VRAM, `llama.cpp`) | Single-Shot LLM | 5/15 (33.3%) | 1.0 | 1,202.1 | 0 |
+| `Qwen3.5-4B-Q4_K_M` (Local Offline — RTX 2050 4 GB VRAM, `llama.cpp`) | **Agent Loop** | **13/15 (86.7%)** | 2.5 | 6,215.3 | 0 |
 
 | Model | Tier | Single-Shot LLM | Agent Loop |
 | --- | --- | --- | --- |
@@ -143,16 +147,23 @@ Verified 15-task live benchmark results across two free-tier providers (`gemini-
 | `nvidia/nemotron-3-ultra-550b-a55b:free` | Easy | 5/5 (100.0%) | 5/5 (100.0%) |
 | `nvidia/nemotron-3-ultra-550b-a55b:free` | Medium | 3/5 (60.0%) | 5/5 (100.0%) |
 | `nvidia/nemotron-3-ultra-550b-a55b:free` | Hard | 1/5 (20.0%) | **5/5 (100.0%)** |
+| `Qwen3.5-4B-Q4_K_M` | Easy | 4/5 (80.0%) | 5/5 (100.0%) |
+| `Qwen3.5-4B-Q4_K_M` | Medium | 0/5 (0.0%) | 4/5 (80.0%) |
+| `Qwen3.5-4B-Q4_K_M` | Hard | 1/5 (20.0%) | **4/5 (80.0%)** |
 
 Key takeaways:
-- **Scaffolding lift on Hard tasks:** Both models reach **15/15 (100%)** in the agent loop, lifting Hard-tier pass rate from **1/5 (20%) → 5/5 (100%)** on both `gemini-3.5-flash-lite` and `nvidia/nemotron-3-ultra-550b-a55b:free` (overall: **53.3% → 100%** and **60.0% → 100%**, respectively).
+- **All 3 providers verified end-to-end:** OpenRouter, Gemini API, and 100% offline local GPU (`llama.cpp` via `--provider ollama --base-url`) all run cleanly through the same zero-dependency loop.
+- **Largest lift on the 4B local model (+53.4 pp):** PatchAnvil lifted `Qwen3.5-4B-Q4_K_M` from **5/15 (33.3%) → 13/15 (86.7%)** (Medium **0/5 → 4/5**, Hard **1/5 → 4/5**). A **2.55 GiB 4B model running 100% offline on a 4 GB laptop GPU** inside the closed loop beats both **550B Nemotron Single-Shot (`9/15 = 60.0%`)** and **Gemini 3.5 Flash-Lite Single-Shot (`8/15 = 53.3%`)** with zero internet or API keys — while both cloud models still top the board in the Agent Loop (`15/15`).
+- **Scaffolding lift on Hard tasks:** Both cloud models reach **15/15 (100%)** in the agent loop, lifting Hard-tier pass rate from **1/5 (20%) → 5/5 (100%)** on both `gemini-3.5-flash-lite` and `nvidia/nemotron-3-ultra-550b-a55b:free` (overall: **53.3% → 100%** and **60.0% → 100%**, respectively).
 - **Test-time compute vs. model scale:** The 550B `nvidia/nemotron-3-ultra-550b-a55b:free` reached 15/15 in **2.3 avg steps / 5,019.4 avg tokens**, whereas the smaller `gemini-3.5-flash-lite` used more test-time loop iterations (**4.3 avg steps / 7,460.8 avg tokens**) to reach the same 15/15 score.
 - **Live guardrail enforcement:** Safety checks blocked 1 invalid/cheat edit attempt during the single-shot OpenRouter run on `medium_03_ttl_cache`.
 
 ### Methodology & Raw Reports
 
-- Both models ran across all 15 tasks with the default **60s** client timeout with zero timeouts or API errors.
-- Full per-task Markdown reports: [evals/results/nemotron-3-ultra-free.md](evals/results/nemotron-3-ultra-free.md) and [evals/results/gemini-3.5-flash-lite.md](evals/results/gemini-3.5-flash-lite.md).
+- Both cloud models ran across all 15 tasks with the default **60s** client timeout with zero timeouts or API errors.
+- **Local offline GPU run (`Qwen3.5-4B-Q4_K_M`):** `NVIDIA GeForce RTX 2050 4 GB VRAM` (`3,197 / 4,096 MiB` used), `llama-server` b13723, CUDA 13.5, flags `--jinja -np 1 -c 16384 -fa on -ctk q8_0 -ctv q8_0 -ngl 99` (~33–34 tok/s), `--timeout 180`, total wall time `34m 06s` (`2,046.2s`).
+- **Local timeout disclosure:** Both Agent Loop failures (`medium_05_config_merge`, `hard_05_expression_eval`) were runaway reasoning-token generations hitting the 180s client timeout (`llm_error`) — the model passed **13/13** non-timeout tasks with zero wrong patches. Across those 13 non-timeout Agent Loop runs, averages were **2.9 steps / 7,171.5 tokens** (vs. `2.5` / `6,215.3` across all 15 tasks, where timed-out runs report `0`). In Single-Shot mode, 4 runs timed out (`easy_04_rate_limiter`, `hard_02_interval_merge`, `hard_04_template_engine`, `hard_05_expression_eval`); the 11 non-timeout runs averaged **1.0 step / 1,639.3 tokens** (vs. `1.0` / `1,202.1` across all 15 tasks).
+- Full per-task Markdown reports: [evals/results/nemotron-3-ultra-free.md](evals/results/nemotron-3-ultra-free.md), [evals/results/gemini-3.5-flash-lite.md](evals/results/gemini-3.5-flash-lite.md), and [evals/results/local-qwen3.5-4b-q4km.md](evals/results/local-qwen3.5-4b-q4km.md).
 
 <details>
 <summary><strong>Example Run Output</strong> (<code>hard_01_three_file_traceback</code>)</summary>
@@ -183,11 +194,12 @@ Patch diff:
 
 </details>
 
-Reproduce both runs:
+Reproduce all three runs:
 
 ```bash
 uv run patchanvil eval --provider gemini --model gemini-3.5-flash-lite --delay 4
 uv run patchanvil eval --provider openrouter --model "nvidia/nemotron-3-ultra-550b-a55b:free" --delay 4
+uv run patchanvil eval --provider ollama --base-url http://127.0.0.1:8080 --model Qwen3.5-4B-Q4_K_M --timeout 180
 ```
 
 ## Real-World Open-Source Validation (SWE-bench Style)
@@ -229,7 +241,7 @@ src/patchanvil/
 evals/
   benchmark.py   # Single-shot vs. agent benchmark runner & Markdown/JSON reporting
   tasks/         # 15 isolated bug-fix repositories (5 easy, 5 medium, 5 hard)
-  results/       # Verified benchmark Markdown reports (Gemini & OpenRouter)
+  results/       # Verified benchmark Markdown reports (Gemini, OpenRouter & Local Offline GPU)
 tests/           # Offline deterministic unit and integration test suite
 AGENTS.md        # Repository engineering rules, guardrails, and verification gates
 LICENSE          # MIT License
