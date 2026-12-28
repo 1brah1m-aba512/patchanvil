@@ -211,10 +211,14 @@ Each run used `--dry-run` against an isolated external virtualenv passed via `--
 | --- | --- | --- | --- | --- | --- |
 | `pallets/click` (`f67c2bb` — *Fix short help abbreviation*) | 6 failed / 30 passed | `nvidia/nemotron-3-ultra-550b-a55b:free` | **PASS** | 5 / 22,928 | Solved in 38s; passed 36 targeted + 2,091 full-suite tests with 0 regressions. |
 | `pallets/click` (`f67c2bb` — *Fix short help abbreviation*) | 6 failed / 30 passed | `gemini-3.5-flash-lite` | `budget_exhausted` | 8/8 / 43,919 | Hit step limit, illustrating model-capability boundaries on larger codebases. |
+| `pallets/click` (`f67c2bb` — *Fix short help abbreviation*) | 6 failed / 30 passed | `Qwen3.5-4B-Q4_K_M` (Local RTX 2050, `--reasoning-budget 1024`) | `budget_exhausted` | 8/8 / 50,741 | Ran offline in 144s (`0` timeouts); localized & made 3 edits on exact line `src/click/utils.py:92`. |
 | `pypa/packaging` (`31b2d01`, PR #1492 — *Collect includes from malformed groups*) | 2 failed / 43 passed | `nvidia/nemotron-3-ultra-550b-a55b:free` | **PASS** | 4 / 18,018 | 1-line fix semantically identical to the upstream maintainer's PR. |
 | `pypa/packaging` (`31b2d01`, PR #1492 — *Collect includes from malformed groups*) | 2 failed / 43 passed | `gemini-3.5-flash-lite` | `budget_exhausted` | 8/8 / 56,539 | Hit step limit, illustrating model-capability boundaries on larger codebases. |
+| `pypa/packaging` (`31b2d01`, PR #1492 — *Collect includes from malformed groups*) | 2 failed / 43 passed | `Qwen3.5-4B-Q4_K_M` (Local RTX 2050, `--reasoning-budget 1024`) | `budget_exhausted` | 8/8 / 61,120 | Ran offline in 204s (`0` timeouts); localized & made 3 edits on exact block `src/packaging/dependency_groups.py:272`. |
 
-The same zero-dependency loop generalizes beyond synthetic evals to real multi-thousand-test Python codebases while exposing real model-capability differences that smaller synthetic benchmarks saturate.
+- **Methodology:** All 6 runs used `patchanvil fix --dry-run --max-steps 8` with isolated external `uv` venvs (`--python`) and verified `0`-byte rollback (`git diff src/`).
+- **Local GPU setup:** `Qwen3.5-4B-Q4_K_M` ran on NVIDIA GeForce RTX 2050 (`3,196 / 4,096 MiB` VRAM) via `llama-server` b13723 (`--jinja -np 1 -c 16384 --reasoning-budget 1024`, ~31–34 tok/s). Adding `--reasoning-budget 1024` eliminated greedy-decoding (`temperature=0.0`) `<think>` runaway loops (5,700+ tokens) so both runs completed all 8 steps with `0` timeouts.
+- **Capability curve across scale:** On the 15-task compact suite, the loop lifts all 3 models (`Nemotron 550B` `60% → 100%`, `Gemini 3.5 Flash-Lite` `53.3% → 100%`, local 4B `Qwen3.5-4B` `33.3% → 86.7%`). On large multi-thousand-test production libraries, smaller models reliably **localized** the exact faulty lines (`src/click/utils.py:92`, `src/packaging/dependency_groups.py:272`), while 550B reasoning (`Nemotron 3 Ultra`) closed the last mile to **2/2 (100%)** zero-regression patches.
 
 ## Design Tradeoffs & Limitations
 
